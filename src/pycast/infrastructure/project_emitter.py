@@ -19,6 +19,9 @@ class CargoFeatures:
     has_regex: bool = False
     has_httpx: bool = False
     has_database: bool = False
+    db_backend: str = "sqlite"
+    has_jwt: bool = False
+    has_multipart: bool = False
 
 
 def sanitize_crate_name(raw_name: str) -> str:
@@ -42,6 +45,7 @@ class RustProjectEmitter:
         features: CargoFeatures | None = None,
         include_docker: bool = True,
         ca_cert_pem: str | None = None,
+        lockfile_content: str | None = None,
     ) -> list[Path]:
         """Emit all generated Rust project artifacts and return written paths."""
         crate_name = sanitize_crate_name(app_name)
@@ -57,6 +61,19 @@ class RustProjectEmitter:
                 self._cargo_toml(crate_name, crate_features),
             )
         )
+        has_lockfile = False
+        if lockfile_content is not None:
+            written.append(
+                self._safe_write(
+                    resolved_root,
+                    Path("Cargo.lock"),
+                    lockfile_content,
+                )
+            )
+            has_lockfile = True
+        elif (resolved_root / "Cargo.lock").is_file():
+            has_lockfile = True
+
         written.append(
             self._safe_write(
                 resolved_root,
@@ -87,7 +104,11 @@ class RustProjectEmitter:
                 self._safe_write(
                     resolved_root,
                     Path("Dockerfile"),
-                    self._dockerfile(crate_name, has_custom_ca=has_custom_ca),
+                    self._dockerfile(
+                        crate_name,
+                        has_custom_ca=has_custom_ca,
+                        has_lockfile=has_lockfile,
+                    ),
                 )
             )
             written.append(
@@ -121,7 +142,12 @@ class RustProjectEmitter:
             'serde_json = "1"',
         ]
         if features.has_routes:
-            deps.insert(0, 'axum = "0.7"')
+            axum_dep = (
+                'axum = { version = "0.7", features = ["multipart"] }'
+                if features.has_multipart
+                else 'axum = "0.7"'
+            )
+            deps.insert(0, axum_dep)
             deps.insert(1, 'tokio = { version = "1", features = ["full"] }')
         if features.has_cors:
             deps.append('tower-http = { version = "0.5", features = ["cors"] }')
@@ -135,8 +161,11 @@ class RustProjectEmitter:
             deps.append('regex = "1"')
         if features.has_httpx:
             deps.append('reqwest = { version = "0.12", features = ["json"] }')
+        if features.has_jwt:
+            deps.append('jsonwebtoken = "9"')
         if features.has_database:
-            deps.append('sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }')
+            backend = "postgres" if features.db_backend == "postgres" else "sqlite"
+            deps.append(f'sqlx = {{ version = "0.8", features = ["runtime-tokio", "{backend}"] }}')
 
         deps_block = "\n".join(deps)
         return (
@@ -149,7 +178,11 @@ class RustProjectEmitter:
         )
 
     @staticmethod
-    def _dockerfile(crate_name: str, has_custom_ca: bool = False) -> str:
+    def _dockerfile(
+        crate_name: str,
+        has_custom_ca: bool = False,
+        has_lockfile: bool = False,
+    ) -> str:
         """Build a multi-stage Dockerfile producing a slim native Rust container."""
         ca_steps = ""
         if has_custom_ca:
@@ -159,13 +192,19 @@ class RustProjectEmitter:
                 'ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"\n'
                 'ENV CARGO_HTTP_CAINFO="/etc/ssl/certs/ca-certificates.crt"\n'
             )
+        copy_cargo = "COPY Cargo.toml Cargo.lock ./\n" if has_lockfile else "COPY Cargo.toml ./\n"
+        build_cmd = (
+            "RUN cargo build --release --locked\n\n"
+            if has_lockfile
+            else "RUN cargo build --release\n\n"
+        )
         return (
             "FROM rust:1-slim-bookworm AS builder\n"
             "WORKDIR /app\n"
             f"{ca_steps}"
-            "COPY Cargo.toml ./\n"
+            f"{copy_cargo}"
             "COPY src ./src\n"
-            "RUN cargo build --release\n\n"
+            f"{build_cmd}"
             "FROM debian:bookworm-slim AS runtime\n"
             "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates "
             "&& rm -rf /var/lib/apt/lists/*\n"

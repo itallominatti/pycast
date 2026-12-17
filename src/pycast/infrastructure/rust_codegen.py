@@ -11,6 +11,7 @@ from pycast.domain.ir import (
     BinaryExpr,
     CallExpr,
     CorsConfig,
+    DictCompExpr,
     DictLiteralExpr,
     EnumIR,
     ExprIR,
@@ -36,6 +37,7 @@ from pycast.domain.ir import (
     SliceExpr,
     StatementIR,
     SubModuleIR,
+    TryExceptStmt,
     UnaryExpr,
     VarDeclStmt,
     VarExpr,
@@ -44,6 +46,7 @@ from pycast.domain.ir import (
 from pycast.domain.types import (
     DictType,
     ListType,
+    LiteralType,
     ModelRefType,
     OptionalType,
     PrimitiveKind,
@@ -93,13 +96,24 @@ def _collect_types(py_type: PyType, kinds: set[PrimitiveKind]) -> None:
 class RustCodeGenerator:
     """Translates a validated PyCast ModuleIR into multi-module Rust source files."""
 
-    def __init__(self, module: ModuleIR) -> None:
-        """Initialize generator with module metadata and symbol lookup tables."""
+    def __init__(self, module: ModuleIR, db_backend: str = "sqlite") -> None:
+        """Initialize generator with module metadata, DB backend, and symbol tables."""
         self._module = module
+        self._db_backend = db_backend
         self._models: dict[str, ModelIR] = {model.name: model for model in module.models}
         self._enums: dict[str, EnumIR] = {enum.name: enum for enum in module.enums}
         self._functions: dict[str, FunctionIR] = {func.name: func for func in module.functions}
         self._var_types: dict[str, PyType] = {}
+
+    def _pool_rust_type(self) -> str:
+        """Return sqlx pool Rust type matching configured db_backend."""
+        return "sqlx::PgPool" if self._db_backend == "postgres" else "sqlx::SqlitePool"
+
+    def _rust_type(self, py_type: PyType) -> str:
+        """Resolve Rust type string taking db_backend into account."""
+        if isinstance(py_type, PrimitiveType) and py_type.kind == PrimitiveKind.DATABASE:
+            return self._pool_rust_type()
+        return py_type.to_rust()
 
     def required_crates(self) -> CargoFeatures:
         """Analyze IR to determine exact Cargo crates required for compilation."""
@@ -122,6 +136,9 @@ class RustCodeGenerator:
                 _collect_types(param.py_type, kinds)
             _collect_types(route.handler.return_type, kinds)
 
+        if PrimitiveKind.EMAIL_STR in kinds:
+            has_regex = True
+
         return CargoFeatures(
             has_routes=bool(self._module.routes),
             has_cors=self._module.cors is not None,
@@ -131,6 +148,9 @@ class RustCodeGenerator:
             has_regex=has_regex,
             has_httpx=self._module.uses_httpx,
             has_database=self._module.uses_database or PrimitiveKind.DATABASE in kinds,
+            db_backend=self._db_backend,
+            has_jwt=self._module.uses_jwt,
+            has_multipart=self._module.uses_multipart or PrimitiveKind.UPLOAD_FILE in kinds,
         )
 
     def generate_submodules(self) -> dict[str, str]:
@@ -160,11 +180,20 @@ class RustCodeGenerator:
             mod_lines = []
             for sub in self._module.submodules:
                 mod_lines.append(f"pub mod {sub.name};")
-                mod_lines.append(f"pub use {sub.name}::*;")
+                exported = [
+                    *[e.name for e in sub.enums],
+                    *[m.name for m in sub.models],
+                    *[f.name for f in sub.functions],
+                ]
+                if exported:
+                    mod_lines.append(f"pub use {sub.name}::{{{', '.join(exported)}}};")
             sections.append("\n".join(mod_lines))
 
         if self._module.routes:
             sections.append(self._emit_app_error())
+
+        if self._module.uses_jwt:
+            sections.append(self._emit_jwt_helper())
 
         shared_state_type = self._find_shared_state_inner()
         if self._module.uses_database or shared_state_type is not None:
@@ -241,11 +270,34 @@ class RustCodeGenerator:
             "}"
         )
 
+    @staticmethod
+    def _emit_jwt_helper() -> str:
+        """Emit HS256 JWT verification helper using jsonwebtoken crate."""
+        return (
+            "#[derive(Debug, Deserialize)]\n"
+            "struct PyCastJwtClaims {\n"
+            "    sub: String,\n"
+            "}\n\n"
+            "pub fn pycast_verify_jwt(\n"
+            "    token: String,\n"
+            "    secret: String,\n"
+            ") -> Result<String, AppError> {\n"
+            "    let validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);\n"
+            "    let data = jsonwebtoken::decode::<PyCastJwtClaims>(\n"
+            "        &token,\n"
+            "        &jsonwebtoken::DecodingKey::from_secret(secret.as_bytes()),\n"
+            "        &validation,\n"
+            "    )\n"
+            '    .map_err(|_| AppError::new(StatusCode::UNAUTHORIZED, "Invalid JWT token"))?;\n'
+            "    Ok(data.claims.sub)\n"
+            "}"
+        )
+
     def _emit_app_state(self, shared_state_inner: PyType | None) -> str:
         """Emit Axum application state holding Database pool and/or SharedState."""
         fields: list[str] = []
         if self._module.uses_database:
-            fields.append("    pub db: sqlx::SqlitePool,")
+            fields.append(f"    pub db: {self._pool_rust_type()},")
         if shared_state_inner is not None:
             rust_inner = shared_state_inner.to_rust()
             state_ty = f"std::sync::Arc<tokio::sync::RwLock<{rust_inner}>>"
@@ -298,8 +350,10 @@ class RustCodeGenerator:
             field_lines.append(f"    pub {field.name}: {field.py_type.to_rust()},")
 
         struct_body = "\n".join(field_lines)
+        sql_safe = self._module.uses_database and self._is_sql_row_model(model)
+        from_row = ", sqlx::FromRow" if sql_safe else ""
         parts.append(
-            f"#[derive(Debug, Clone, Default, Serialize, Deserialize)]\n"
+            f"#[derive(Debug, Clone, Default, Serialize, Deserialize{from_row})]\n"
             f"pub struct {model.name} {{\n"
             f"{struct_body}\n"
             f"}}"
@@ -359,30 +413,73 @@ class RustCodeGenerator:
             f".unwrap_or_else(|| {default_code})"
         )
 
+    @staticmethod
+    def _is_sql_row_model(model: ModelIR) -> bool:
+        """Return True if all fields of a model are directly compatible with sqlx::FromRow."""
+        if model.is_settings or not model.fields:
+            return False
+        sql_primitives = {
+            PrimitiveKind.INT,
+            PrimitiveKind.FLOAT,
+            PrimitiveKind.STR,
+            PrimitiveKind.BOOL,
+            PrimitiveKind.EMAIL_STR,
+        }
+        for field in model.fields:
+            inner = (
+                field.py_type.inner
+                if isinstance(field.py_type, OptionalType)
+                else field.py_type
+            )
+            if not isinstance(inner, PrimitiveType) or inner.kind not in sql_primitives:
+                return False
+        return True
+
     def _emit_model_validation(self, model: ModelIR) -> str:
-        """Emit Rust runtime validation mirroring Pydantic Field constraints."""
+        """Emit Rust runtime validation for Field, EmailStr, Literal, and validators."""
         checks: list[str] = []
         for field in model.fields:
             checks.extend(self._emit_field_checks(field))
+        for validator in model.validators:
+            val_fn_name = f"validate_{model.name.lower()}_{validator.func.name}"
+            checks.append(f"        let _ = {val_fn_name}(self.{validator.field_name}.clone());")
+
+        validator_helpers = [
+            self._emit_function(
+                FunctionIR(
+                    name=f"validate_{model.name.lower()}_{val.func.name}",
+                    params=val.func.params,
+                    return_type=val.func.return_type,
+                    body=val.func.body,
+                    is_async=False,
+                ),
+                public=False,
+            )
+            for val in model.validators
+        ]
 
         if not checks:
-            return (
+            impl_block = (
                 f"impl {model.name} {{\n"
                 f"    pub fn validate(&self) -> Result<(), AppError> {{\n"
                 f"        Ok(())\n"
                 f"    }}\n"
                 f"}}"
             )
+        else:
+            body = "\n".join(checks)
+            impl_block = (
+                f"impl {model.name} {{\n"
+                f"    pub fn validate(&self) -> Result<(), AppError> {{\n"
+                f"{body}\n"
+                f"        Ok(())\n"
+                f"    }}\n"
+                f"}}"
+            )
 
-        body = "\n".join(checks)
-        return (
-            f"impl {model.name} {{\n"
-            f"    pub fn validate(&self) -> Result<(), AppError> {{\n"
-            f"{body}\n"
-            f"        Ok(())\n"
-            f"    }}\n"
-            f"}}"
-        )
+        if validator_helpers:
+            return "\n\n".join([*validator_helpers, impl_block])
+        return impl_block
 
     def _emit_field_checks(self, field: FieldIR) -> list[str]:
         """Generate validation checks for a single model field."""
@@ -394,11 +491,30 @@ class RustCodeGenerator:
         indent = "            " if is_optional else "        "
 
         inner_checks: list[str] = []
+        err_prefix = f"{indent}    return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, "
         if isinstance(inner_type, ModelRefType) and inner_type.name in self._models:
             inner_checks.append(f"{indent}{accessor}.validate()?;")
+        if isinstance(inner_type, PrimitiveType) and inner_type.kind == PrimitiveKind.EMAIL_STR:
+            email_pat = _escape_rust_string(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+            email_msg = _escape_rust_string(f"Field '{field.name}' must be a valid email address")
+            inner_checks.append(
+                f"{indent}let re_email_{field.name} = regex::Regex::new({email_pat}).unwrap();\n"
+                f"{indent}if !re_email_{field.name}.is_match(&{accessor}) {{\n"
+                f"{err_prefix}{email_msg}));\n"
+                f"{indent}}}"
+            )
+        if isinstance(inner_type, LiteralType):
+            allowed = ", ".join(_escape_rust_string(v) for v in inner_type.values)
+            lit_msg = _escape_rust_string(
+                f"Field '{field.name}' must be one of: {', '.join(inner_type.values)}"
+            )
+            inner_checks.append(
+                f"{indent}if ![{allowed}].contains(&{accessor}.as_str()) {{\n"
+                f"{err_prefix}{lit_msg}));\n"
+                f"{indent}}}"
+            )
 
         constraints = field.constraints
-        err_prefix = f"{indent}    return Err(AppError::new(StatusCode::UNPROCESSABLE_ENTITY, "
         if constraints.has_any():
             if constraints.gt is not None:
                 val = self._format_numeric_bound(constraints.gt, inner_type)
@@ -480,8 +596,10 @@ class RustCodeGenerator:
         """Emit a standalone Rust function."""
         pub_kw = "pub " if public else ""
         async_kw = "async " if func.is_async else ""
-        params = ", ".join(f"{param.name}: {param.py_type.to_rust()}" for param in func.params)
-        ret = func.return_type.to_rust()
+        params = ", ".join(
+            f"{param.name}: {self._rust_type(param.py_type)}" for param in func.params
+        )
+        ret = self._rust_type(func.return_type)
         previous_scope = self._var_types
         self._var_types = {param.name: param.py_type for param in func.params}
         try:
@@ -500,15 +618,19 @@ class RustCodeGenerator:
         body_param: ParamIR | None = None
         query_params: list[ParamIR] = []
         header_params: list[ParamIR] = []
+        cookie_params: list[ParamIR] = []
         depends_params: list[ParamIR] = []
         db_param: ParamIR | None = None
         state_param: ParamIR | None = None
+        upload_param: ParamIR | None = None
 
         for param in handler.params:
             if param.depends_on is not None:
                 depends_params.append(param)
             elif param.is_header:
                 header_params.append(param)
+            elif param.is_cookie:
+                cookie_params.append(param)
             elif isinstance(param.py_type, SharedStateType):
                 state_param = param
             elif (
@@ -516,6 +638,16 @@ class RustCodeGenerator:
                 and param.py_type.kind == PrimitiveKind.DATABASE
             ):
                 db_param = param
+            elif (
+                isinstance(param.py_type, PrimitiveType)
+                and param.py_type.kind == PrimitiveKind.BACKGROUND_TASKS
+            ):
+                continue
+            elif (
+                isinstance(param.py_type, PrimitiveType)
+                and param.py_type.kind == PrimitiveKind.UPLOAD_FILE
+            ):
+                upload_param = param
             elif param.name in path_param_set:
                 path_params.append(param)
             elif isinstance(param.py_type, ModelRefType) and param.py_type.name in self._models:
@@ -531,8 +663,11 @@ class RustCodeGenerator:
         extractors: list[str] = []
         prelude_lines: list[str] = []
 
+        needs_dep_state = any(self._dep_needs_state(dep) for dep in depends_params)
+        needs_dep_headers = any(self._dep_needs_headers(dep) for dep in depends_params)
+
         if (self._module.uses_database or shared_state_inner is not None) and (
-            db_param is not None or state_param is not None
+            db_param is not None or state_param is not None or needs_dep_state
         ):
             extractors.append("State(pycast_state): State<PyCastAppState>")
             if db_param is not None:
@@ -550,23 +685,12 @@ class RustCodeGenerator:
             types = ", ".join(param.py_type.to_rust() for param in ordered_path_params)
             extractors.append(f"Path(({names})): Path<({types})>")
 
-        if header_params:
+        if header_params or cookie_params or needs_dep_headers:
             extractors.append("headers: HeaderMap")
             for param in header_params:
-                header_key = (param.header_alias or param.name.replace("_", "-")).lower()
-                escaped_key = _escape_rust_string(header_key)
-                if isinstance(param.py_type, OptionalType):
-                    prelude_lines.append(
-                        f"    let {param.name}: Option<String> = headers.get({escaped_key})"
-                        ".and_then(|v| v.to_str().ok()).map(|s| s.to_string());"
-                    )
-                else:
-                    missing_msg = _escape_rust_string(f"Missing required header '{header_key}'")
-                    prelude_lines.append(
-                        f"    let {param.name}: String = headers.get({escaped_key})"
-                        ".and_then(|v| v.to_str().ok()).map(|s| s.to_string())"
-                        f".ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, {missing_msg}))?;"
-                    )
+                prelude_lines.append(self._emit_header_extract(param))
+            for param in cookie_params:
+                prelude_lines.append(self._emit_cookie_extract(param))
 
         if query_params:
             query_struct_name = f"{_to_pascal_case(handler.name)}Query"
@@ -574,6 +698,17 @@ class RustCodeGenerator:
             extractors.append(f"Query(query): Query<{query_struct_name}>")
             for param in query_params:
                 prelude_lines.append(f"    let {param.name} = query.{param.name};")
+
+        if upload_param is not None:
+            extractors.append("mut pycast_multipart: axum::extract::Multipart")
+            prelude_lines.append(
+                f"    let mut {upload_param.name}: Vec<u8> = Vec::new();\n"
+                "    if let Ok(Some(field)) = pycast_multipart.next_field().await {\n"
+                "        if let Ok(bytes) = field.bytes().await {\n"
+                f"            {upload_param.name} = bytes.to_vec();\n"
+                "        }\n"
+                "    }"
+            )
 
         if body_param is not None:
             extractors.append(
@@ -602,6 +737,67 @@ class RustCodeGenerator:
         )
         return "\n\n".join(sections)
 
+    @staticmethod
+    def _emit_header_extract(param: ParamIR) -> str:
+        """Emit HeaderMap extraction for a required or optional Header parameter."""
+        header_key = (param.header_alias or param.name.replace("_", "-")).lower()
+        escaped_key = _escape_rust_string(header_key)
+        if isinstance(param.py_type, OptionalType):
+            return (
+                f"    let {param.name}: Option<String> = headers.get({escaped_key})"
+                ".and_then(|v| v.to_str().ok()).map(|s| s.to_string());"
+            )
+        missing_msg = _escape_rust_string(f"Missing required header '{header_key}'")
+        return (
+            f"    let {param.name}: String = headers.get({escaped_key})"
+            ".and_then(|v| v.to_str().ok()).map(|s| s.to_string())"
+            f".ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, {missing_msg}))?;"
+        )
+
+    @staticmethod
+    def _emit_cookie_extract(param: ParamIR) -> str:
+        """Emit Cookie header parsing for a required or optional Cookie parameter."""
+        cookie_key = param.cookie_alias or param.name
+        escaped_prefix = _escape_rust_string(f"{cookie_key}=")
+        finder = (
+            'headers.get("cookie").and_then(|v| v.to_str().ok()).and_then(|raw| '
+            f"raw.split(';').map(|s| s.trim()).find_map(|p| p.strip_prefix({escaped_prefix}))"
+            ").map(|s| s.to_string())"
+        )
+        if isinstance(param.py_type, OptionalType):
+            return f"    let {param.name}: Option<String> = {finder};"
+        missing_msg = _escape_rust_string(f"Missing required cookie '{cookie_key}'")
+        return (
+            f"    let {param.name}: String = {finder}"
+            f".ok_or_else(|| AppError::new(StatusCode::BAD_REQUEST, {missing_msg}))?;"
+        )
+
+    def _dep_needs_state(self, dep: ParamIR) -> bool:
+        """Return True if a Depends provider chain requires PyCastAppState."""
+        provider = self._functions.get(dep.depends_on or "")
+        if provider is None:
+            return False
+        for p in provider.params:
+            if isinstance(p.py_type, SharedStateType) or (
+                isinstance(p.py_type, PrimitiveType) and p.py_type.kind == PrimitiveKind.DATABASE
+            ):
+                return True
+            if p.depends_on is not None and self._dep_needs_state(p):
+                return True
+        return False
+
+    def _dep_needs_headers(self, dep: ParamIR) -> bool:
+        """Return True if a Depends provider chain requires HeaderMap."""
+        provider = self._functions.get(dep.depends_on or "")
+        if provider is None:
+            return False
+        for p in provider.params:
+            if p.is_header or p.is_cookie:
+                return True
+            if p.depends_on is not None and self._dep_needs_headers(p):
+                return True
+        return False
+
     def _emit_depends_chain(self, dep: ParamIR, emitted: set[str]) -> list[str]:
         """Emit chained Depends(...) provider invocations in topological order."""
         assert dep.depends_on is not None
@@ -621,11 +817,44 @@ class RustCodeGenerator:
                         )
                         lines.extend(self._emit_depends_chain(sub_alias, emitted))
                     arg_names.append(f"{sub_var}.clone()")
+                elif sub_param.is_header:
+                    hdr_var = f"__hdr_{sub_param.name}"
+                    lines.append(
+                        self._emit_header_extract(
+                            ParamIR(
+                                name=hdr_var,
+                                py_type=sub_param.py_type,
+                                is_header=True,
+                                header_alias=sub_param.header_alias or sub_param.name,
+                            )
+                        )
+                    )
+                    arg_names.append(hdr_var)
+                elif sub_param.is_cookie:
+                    ck_var = f"__ck_{sub_param.name}"
+                    lines.append(
+                        self._emit_cookie_extract(
+                            ParamIR(
+                                name=ck_var,
+                                py_type=sub_param.py_type,
+                                is_cookie=True,
+                                cookie_alias=sub_param.cookie_alias or sub_param.name,
+                            )
+                        )
+                    )
+                    arg_names.append(ck_var)
+                elif (
+                    isinstance(sub_param.py_type, PrimitiveType)
+                    and sub_param.py_type.kind == PrimitiveKind.DATABASE
+                ):
+                    arg_names.append("pycast_state.db.clone()")
+                elif isinstance(sub_param.py_type, SharedStateType):
+                    arg_names.append("pycast_state.shared_state.clone()")
 
         await_suffix = ".await" if provider is not None and provider.is_async else ""
         args_str = ", ".join(arg_names)
         lines.append(
-            f"    let {dep.name}: {dep.py_type.to_rust()} = "
+            f"    let {dep.name}: {self._rust_type(dep.py_type)} = "
             f"{dep.depends_on}({args_str}){await_suffix};"
         )
         emitted.add(dep.name)
@@ -734,6 +963,19 @@ class RustCodeGenerator:
 
         if isinstance(stmt, MatchStmt):
             return self._emit_match(stmt, indent, prefix, route_context)
+
+        if isinstance(stmt, TryExceptStmt):
+            try_code = self._emit_statements(stmt.try_body, indent + 2, route_context)
+            exc_code = self._emit_statements(stmt.except_body, indent + 2, route_context)
+            return (
+                f"{prefix}let __try_res: Result<(), AppError> = (|| {{\n"
+                f"{try_code}\n"
+                f"{prefix}    Ok(())\n"
+                f"{prefix}}})();\n"
+                f"{prefix}if __try_res.is_err() {{\n"
+                f"{exc_code}\n"
+                f"{prefix}}}"
+            )
 
         if isinstance(stmt, WhileStmt):
             cond = self._emit_expr(stmt.condition)
@@ -977,6 +1219,23 @@ class RustCodeGenerator:
                 )
             return f"{iterable}.into_iter().map(|{expr.target}| {elt}).collect::<Vec<_>>()"
 
+        if isinstance(expr, DictCompExpr):
+            iterable = self._emit_value_expr(expr.iterable)
+            key_code = self._emit_expr(expr.key)
+            val_code = self._emit_expr(expr.value)
+            if expr.condition is not None:
+                cond = self._emit_expr(expr.condition)
+                t = expr.target
+                return (
+                    f"{iterable}.into_iter()"
+                    f".filter(|{t}| {{ let {t} = {t}.clone(); {cond} }})"
+                    f".map(|{t}| ({key_code}, {val_code})).collect::<HashMap<_, _>>()"
+                )
+            return (
+                f"{iterable}.into_iter()"
+                f".map(|{expr.target}| ({key_code}, {val_code})).collect::<HashMap<_, _>>()"
+            )
+
         if isinstance(expr, FStringExpr):
             template = _escape_rust_string(expr.template)
             if not expr.args:
@@ -1006,24 +1265,22 @@ class RustCodeGenerator:
 
         if (
             isinstance(receiver_type, PrimitiveType)
+            and receiver_type.kind == PrimitiveKind.BACKGROUND_TASKS
+            and call.method == "add_task"
+            and call.args
+            and isinstance(call.args[0], VarExpr)
+        ):
+            task_fn = call.args[0].name
+            task_args = ", ".join(self._emit_value_expr(a) for a in call.args[1:])
+            fn_ir = self._functions.get(task_fn)
+            await_kw = ".await" if fn_ir is not None and fn_ir.is_async else ""
+            return f"tokio::spawn(async move {{ let _ = {task_fn}({task_args}){await_kw}; }})"
+
+        if (
+            isinstance(receiver_type, PrimitiveType)
             and receiver_type.kind == PrimitiveKind.DATABASE
         ):
-            if call.method == "execute" and len(args) == 1:
-                return (
-                    f"sqlx::query(&{args[0]}).execute(&{receiver}).await"
-                    ".map(|r| r.rows_affected() as i64)"
-                    ".map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?"
-                )
-            if call.method == "fetch_scalar_int" and len(args) == 1:
-                return (
-                    f"sqlx::query_scalar::<_, i64>(&{args[0]}).fetch_one(&{receiver}).await"
-                    ".map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?"
-                )
-            if call.method == "fetch_scalar_str" and len(args) == 1:
-                return (
-                    f"sqlx::query_scalar::<_, String>(&{args[0]}).fetch_one(&{receiver}).await"
-                    ".map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?"
-                )
+            return self._emit_database_call(receiver, call.method, call.args)
 
         if call.method == "upper" and not args:
             return f"{receiver}.to_uppercase()"
@@ -1049,10 +1306,86 @@ class RustCodeGenerator:
 
         return f"{receiver}.{call.method}({', '.join(args)})"
 
+    def _emit_database_call(self, receiver: str, method: str, raw_args: tuple[ExprIR, ...]) -> str:
+        """Emit parameterized SQLx query calls using .bind(...) to prevent SQL injection."""
+        err_map = ".map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?"
+
+        def build_binds(param_expr: ExprIR | None) -> str:
+            if param_expr is None:
+                return ""
+            if isinstance(param_expr, ListLiteralExpr):
+                return "".join(f".bind({self._emit_value_expr(el)})" for el in param_expr.elements)
+            return f".bind({self._emit_value_expr(param_expr)})"
+
+        if method == "execute" and raw_args:
+            query = self._emit_value_expr(raw_args[0])
+            binds = build_binds(raw_args[1] if len(raw_args) > 1 else None)
+            return (
+                f"sqlx::query(&{query}){binds}.execute(&{receiver}).await"
+                f".map(|r| r.rows_affected() as i64){err_map}"
+            )
+
+        if method == "fetch_scalar_int" and raw_args:
+            query = self._emit_value_expr(raw_args[0])
+            binds = build_binds(raw_args[1] if len(raw_args) > 1 else None)
+            return (
+                f"sqlx::query_scalar::<_, i64>(&{query}){binds}"
+                f".fetch_one(&{receiver}).await{err_map}"
+            )
+
+        if method == "fetch_scalar_str" and raw_args:
+            query = self._emit_value_expr(raw_args[0])
+            binds = build_binds(raw_args[1] if len(raw_args) > 1 else None)
+            return (
+                f"sqlx::query_scalar::<_, String>(&{query}){binds}"
+                f".fetch_one(&{receiver}).await{err_map}"
+            )
+
+        if method == "fetch_one_as" and len(raw_args) >= 2 and isinstance(raw_args[0], VarExpr):
+            model_name = raw_args[0].name
+            query = self._emit_value_expr(raw_args[1])
+            binds = build_binds(raw_args[2] if len(raw_args) > 2 else None)
+            return (
+                f"sqlx::query_as::<_, {model_name}>(&{query}){binds}"
+                f".fetch_one(&{receiver}).await{err_map}"
+            )
+
+        if method == "fetch_all_as" and len(raw_args) >= 2 and isinstance(raw_args[0], VarExpr):
+            model_name = raw_args[0].name
+            query = self._emit_value_expr(raw_args[1])
+            binds = build_binds(raw_args[2] if len(raw_args) > 2 else None)
+            return (
+                f"sqlx::query_as::<_, {model_name}>(&{query}){binds}"
+                f".fetch_all(&{receiver}).await{err_map}"
+            )
+
+        rendered = ", ".join(self._emit_value_expr(a) for a in raw_args)
+        return f"{receiver}.{method}({rendered})"
+
     def _emit_call(self, call: CallExpr) -> str:
-        """Emit builtin, httpx, model constructor, or function call expressions."""
+        """Emit builtin, httpx, JWT, model constructor, or function call expressions."""
         if call.callee == "len" and len(call.positional_args) == 1:
             return f"({self._emit_expr(call.positional_args[0])}.len() as i64)"
+
+        if call.callee == "sum" and len(call.positional_args) == 1:
+            return f"{self._emit_expr(call.positional_args[0])}.iter().copied().sum::<i64>()"
+
+        if call.callee == "min" and len(call.positional_args) == 1:
+            target = self._emit_expr(call.positional_args[0])
+            return f"{target}.iter().copied().min().unwrap_or_default()"
+
+        if call.callee == "max" and len(call.positional_args) == 1:
+            target = self._emit_expr(call.positional_args[0])
+            return f"{target}.iter().copied().max().unwrap_or_default()"
+
+        if call.callee == "sorted" and len(call.positional_args) == 1:
+            arg = self._emit_value_expr(call.positional_args[0])
+            return f"{{ let mut __s = {arg}; __s.sort(); __s }}"
+
+        if call.callee == "verify_jwt" and len(call.positional_args) == 2:
+            tok = self._emit_value_expr(call.positional_args[0])
+            sec = self._emit_value_expr(call.positional_args[1])
+            return f"pycast_verify_jwt({tok}, {sec})?"
 
         if call.callee == "httpx.get" and len(call.positional_args) == 1:
             url = self._emit_value_expr(call.positional_args[0])
@@ -1139,10 +1472,16 @@ class RustCodeGenerator:
         if self._module.uses_database or shared_state_inner is not None:
             init_fields: list[str] = []
             if self._module.uses_database:
+                default_url = (
+                    "postgres://postgres:postgres@localhost/app"
+                    if self._db_backend == "postgres"
+                    else "sqlite::memory:"
+                )
+                pool_type = self._pool_rust_type()
                 state_init_lines.append(
                     '    let db_url = std::env::var("DATABASE_URL")'
-                    '.unwrap_or_else(|_| "sqlite::memory:".to_string());\n'
-                    "    let db = sqlx::SqlitePool::connect(&db_url)\n"
+                    f'.unwrap_or_else(|_| "{default_url}".to_string());\n'
+                    f"    let db = {pool_type}::connect(&db_url)\n"
                     '        .await\n        .expect("failed to connect database");'
                 )
                 init_fields.append("db")
