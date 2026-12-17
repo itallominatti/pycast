@@ -120,3 +120,85 @@ async def enterprise_flow(html: str, jws: str) -> str:
     assert "pycast_image_resize(" in result.main_rs
     assert "pycast_xlsx_write_cell(" in result.main_rs
     assert "pycast_schedule_cron(" in result.main_rs
+    assert 'base64 = "0.22"' in cargo
+    assert "x509_parser::parse_x509_certificate" in result.main_rs
+    assert ".verify_signature(Some(pair[1].public_key()))" in result.main_rs
+    assert "jsonwebtoken::Algorithm::ES256" in result.main_rs
+
+
+def test_django_advanced_q_f_annotate_subquery_and_sql_migrations(tmp_path: Path) -> None:
+    """Q(), F(), annotate(Count), Subquery/OuterRef, and 0001_initial.sql DDL compile cleanly."""
+    source = """
+from django.db import models
+from django.db.models import Count, F, OuterRef, Q, Subquery
+from django.urls import path
+from rest_framework.decorators import api_view
+from rest_framework.response import Response
+
+class Patient(models.Model):
+    id = models.BigAutoField()
+    name = models.CharField(max_length=120)
+    age = models.IntegerField()
+    min_age = models.IntegerField()
+
+    class Meta:
+        db_table = "patients"
+
+class Note(models.Model):
+    id = models.BigAutoField()
+    patient_id = models.IntegerField()
+
+    class Meta:
+        db_table = "notes"
+
+@api_view(["GET"])
+def search_patients(request, q: str) -> list[Patient]:
+    rows: list[Patient] = (
+        Patient.objects.filter(Q(age__gte=18) | ~Q(name__icontains=q), age__lt=F("min_age"))
+        .annotate(total=Count("id"))
+        .order_by("-id")
+    )
+    return Response(rows)
+
+@api_view(["GET"])
+def with_subquery(request) -> list[Patient]:
+    rows: list[Patient] = Patient.objects.filter(
+        id=Subquery(Note.objects.filter(patient_id=OuterRef("id")))
+    )
+    return Response(rows)
+
+urlpatterns = [
+    path("patients/search/", search_patients),
+    path("patients/subquery/", with_subquery),
+]
+"""
+    src = tmp_path / "adv_orm.py"
+    src.write_text(source, encoding="utf-8")
+    out_dir = tmp_path / "adv_orm_out"
+
+    compiler = PyCastCompiler()
+    result = compiler.build_file(
+        src,
+        out_dir,
+        app_name="adv_orm",
+        db_backend="postgres",
+        include_docker=False,
+    )
+
+    migration_file = out_dir / "migrations" / "0001_initial.sql"
+    assert migration_file.is_file()
+    ddl = migration_file.read_text(encoding="utf-8")
+    assert "CREATE TABLE IF NOT EXISTS patients" in ddl
+    assert "id BIGINT PRIMARY KEY" in ddl
+    assert "CREATE TABLE IF NOT EXISTS notes" in ddl
+
+    main_rs = result.main_rs
+    assert (
+        "SELECT *, COUNT(id) AS total FROM patients "
+        "WHERE (age >= $1 OR (NOT LOWER(name) LIKE LOWER($2))) "
+        "AND age < min_age GROUP BY id ORDER BY id DESC"
+    ) in main_rs
+    assert (
+        "SELECT * FROM patients WHERE id = "
+        "(SELECT * FROM notes WHERE patient_id = patients.id LIMIT 1)"
+    ) in main_rs
