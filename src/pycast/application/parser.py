@@ -11,6 +11,9 @@ from pycast.domain.ir import (
     BinaryExpr,
     CallExpr,
     CorsConfig,
+    DictLiteralExpr,
+    EnumIR,
+    EnumVariantIR,
     ExprIR,
     ExprStmt,
     FieldConstraints,
@@ -21,14 +24,21 @@ from pycast.domain.ir import (
     FunctionIR,
     HttpMethod,
     IfStmt,
+    IndexExpr,
+    ListCompExpr,
     ListLiteralExpr,
     LiteralExpr,
+    MatchCaseIR,
+    MatchStmt,
+    MethodCallExpr,
     ModelIR,
     ModuleIR,
     ParamIR,
     RaiseHttpExceptionStmt,
     ReturnStmt,
     RouteIR,
+    RouterIncludeIR,
+    SliceExpr,
     StatementIR,
     UnaryExpr,
     VarDeclStmt,
@@ -43,10 +53,24 @@ from pycast.domain.types import (
     PrimitiveKind,
     PrimitiveType,
     PyType,
+    SharedStateType,
+    UnionType,
 )
 
 ALLOWED_IMPORT_MODULES = frozenset(
-    {"typing", "pydantic", "pydantic_settings", "fastapi", "__future__"}
+    {
+        "typing",
+        "pydantic",
+        "pydantic_settings",
+        "fastapi",
+        "__future__",
+        "enum",
+        "uuid",
+        "datetime",
+        "decimal",
+        "httpx",
+        "pycast",
+    }
 )
 
 FORBIDDEN_DYNAMIC_CALLS = frozenset(
@@ -69,6 +93,10 @@ PRIMITIVE_TYPE_MAP: dict[str, PrimitiveKind] = {
     "str": PrimitiveKind.STR,
     "bool": PrimitiveKind.BOOL,
     "None": PrimitiveKind.NONE,
+    "UUID": PrimitiveKind.UUID,
+    "datetime": PrimitiveKind.DATETIME,
+    "Decimal": PrimitiveKind.DECIMAL,
+    "Database": PrimitiveKind.DATABASE,
 }
 
 BINARY_OP_MAP: dict[type[ast.operator], str] = {
@@ -87,6 +115,8 @@ COMPARE_OP_MAP: dict[type[ast.cmpop], str] = {
     ast.LtE: "<=",
     ast.Gt: ">",
     ast.GtE: ">=",
+    ast.In: "in",
+    ast.NotIn: "not_in",
 }
 
 BOOL_OP_MAP: dict[type[ast.boolop], str] = {
@@ -109,8 +139,13 @@ class StrictPythonParser:
         self._file_path = file_path
         self._base_dir = base_dir.resolve() if base_dir is not None else None
         self._app_var: str | None = None
+        self._router_prefixes: dict[str, str] = {}
+        self._router_includes: list[RouterIncludeIR] = []
         self._local_imports: list[str] = []
         self._cors: CorsConfig | None = None
+        self._uses_httpx: bool = False
+        self._uses_database: bool = False
+        self._uses_shared_state: bool = False
 
     def parse(self, source: str, module_name: str) -> ModuleIR:
         """Parse Python source text into a validated ModuleIR."""
@@ -125,6 +160,7 @@ class StrictPythonParser:
             raise UnsupportedSyntaxError(f"Python syntax error: {exc.msg}", location) from exc
 
         models: list[ModelIR] = []
+        enums: list[EnumIR] = []
         functions: list[FunctionIR] = []
         routes: list[RouteIR] = []
 
@@ -137,10 +173,17 @@ class StrictPythonParser:
             if isinstance(node, ast.Assign):
                 self._parse_top_level_assign(node)
                 continue
-            if isinstance(node, ast.Expr) and self._try_parse_middleware(node.value):
+            if isinstance(node, ast.Expr) and (
+                self._try_parse_middleware(node.value)
+                or self._try_parse_include_router(node.value)
+            ):
                 continue
             if isinstance(node, ast.ClassDef):
-                models.append(self._parse_model(node))
+                parsed_enum = self._try_parse_enum(node)
+                if parsed_enum is not None:
+                    enums.append(parsed_enum)
+                else:
+                    models.append(self._parse_model(node))
                 continue
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 route = self._try_parse_route(node)
@@ -158,10 +201,16 @@ class StrictPythonParser:
             name=module_name,
             app_var=self._app_var,
             models=tuple(models),
+            enums=tuple(enums),
             functions=tuple(functions),
             routes=tuple(routes),
             local_imports=tuple(self._local_imports),
+            router_prefixes=tuple(self._router_prefixes.items()),
+            router_includes=tuple(self._router_includes),
             cors=self._cors,
+            uses_httpx=self._uses_httpx,
+            uses_database=self._uses_database,
+            uses_shared_state=self._uses_shared_state,
         )
 
     def _loc(self, node: ast.AST) -> SourceLocation:
@@ -187,14 +236,16 @@ class StrictPythonParser:
             for alias in node.names:
                 root = alias.name.split(".")[0]
                 if root in ALLOWED_IMPORT_MODULES:
+                    if root == "httpx":
+                        self._uses_httpx = True
                     continue
                 if self._has_local_module(alias.name):
                     self._local_imports.append(alias.name)
                     continue
                 raise UnsupportedSyntaxError(
                     f"Unsupported import '{alias.name}'. "
-                    "PyCast currently supports typing, pydantic, pydantic_settings, "
-                    "fastapi, and local project modules.",
+                    "PyCast supports typing, pydantic, pydantic_settings, fastapi, "
+                    "enum, uuid, datetime, decimal, httpx, pycast.runtime, and local modules.",
                     self._loc(node),
                 )
             return
@@ -202,14 +253,16 @@ class StrictPythonParser:
         full_module = node.module or ""
         root = full_module.split(".")[0]
         if root in ALLOWED_IMPORT_MODULES:
+            if root == "httpx":
+                self._uses_httpx = True
             return
         if full_module and self._has_local_module(full_module):
             self._local_imports.append(full_module)
             return
         raise UnsupportedSyntaxError(
             f"Unsupported import from '{node.module}'. "
-            "PyCast currently supports typing, pydantic, pydantic_settings, "
-            "fastapi, and local project modules.",
+            "PyCast supports typing, pydantic, pydantic_settings, fastapi, "
+            "enum, uuid, datetime, decimal, httpx, pycast.runtime, and local modules.",
             self._loc(node),
         )
 
@@ -224,6 +277,76 @@ class StrictPythonParser:
         except ValueError:
             return False
         return candidate.is_file()
+
+    def _parse_top_level_assign(self, node: ast.Assign) -> None:
+        """Recognize FastAPI and APIRouter instantiations at module scope."""
+        if (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+        ):
+            target_name = node.targets[0].id
+            callee = node.value.func.id
+            if callee == "FastAPI":
+                self._app_var = target_name
+                return
+            if callee == "APIRouter":
+                prefix = ""
+                for kw in node.value.keywords:
+                    if kw.arg == "prefix":
+                        if not isinstance(kw.value, ast.Constant) or not isinstance(
+                            kw.value.value, str
+                        ):
+                            raise TypeCheckError(
+                                "APIRouter prefix must be a string literal.",
+                                self._loc(kw),
+                            )
+                        prefix = kw.value.value
+                self._router_prefixes[target_name] = prefix
+                return
+
+        raise UnsupportedSyntaxError(
+            "Top-level untyped assignment is not allowed. "
+            "Only 'app = FastAPI(...)' or 'router = APIRouter(...)' are supported.",
+            self._loc(node),
+        )
+
+    def _try_parse_include_router(self, expr: ast.expr) -> bool:
+        """Recognize app.include_router(router, prefix=...) calls."""
+        if (
+            not isinstance(expr, ast.Call)
+            or not isinstance(expr.func, ast.Attribute)
+            or not isinstance(expr.func.value, ast.Name)
+            or expr.func.value.id != self._app_var
+            or expr.func.attr != "include_router"
+        ):
+            return False
+
+        if not expr.args or not isinstance(expr.args[0], ast.Name):
+            raise TypeCheckError(
+                "include_router() requires a router variable as its first argument.",
+                self._loc(expr),
+            )
+
+        prefix = ""
+        for kw in expr.keywords:
+            if kw.arg == "prefix":
+                if not isinstance(kw.value, ast.Constant) or not isinstance(kw.value.value, str):
+                    raise TypeCheckError(
+                        "include_router prefix must be a string literal.",
+                        self._loc(kw),
+                    )
+                prefix = kw.value.value
+
+        self._router_includes.append(
+            RouterIncludeIR(
+                router_var=expr.args[0].id,
+                prefix=prefix,
+                location=self._loc(expr),
+            )
+        )
+        return True
 
     def _try_parse_middleware(self, expr: ast.expr) -> bool:
         """Recognize app.add_middleware(CORSMiddleware, ...) calls."""
@@ -289,33 +412,47 @@ class StrictPythonParser:
             values.append(element.value)
         return tuple(values)
 
-    def _parse_top_level_assign(self, node: ast.Assign) -> None:
-        """Recognize FastAPI application instantiation at module scope."""
-        if (
-            len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Name)
-            and node.value.func.id == "FastAPI"
-        ):
-            self._app_var = node.targets[0].id
-            return
+    def _try_parse_enum(self, node: ast.ClassDef) -> EnumIR | None:
+        """Parse a Python Enum or StrEnum class if present among its bases."""
+        base_names = [base.id for base in node.bases if isinstance(base, ast.Name)]
+        if "Enum" not in base_names and "StrEnum" not in base_names:
+            return None
 
-        raise UnsupportedSyntaxError(
-            "Top-level untyped assignment is not allowed. "
-            "Only 'app = FastAPI(...)' is supported at module level.",
-            self._loc(node),
-        )
+        variants: list[EnumVariantIR] = []
+        for stmt in node.body:
+            if self._is_docstring_stmt(stmt) or isinstance(stmt, ast.Pass):
+                continue
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, (str, int))
+                and not isinstance(stmt.value.value, bool)
+            ):
+                variants.append(EnumVariantIR(name=stmt.targets[0].id, value=stmt.value.value))
+                continue
+            raise UnsupportedSyntaxError(
+                f"Enum '{node.name}' variants must be string or int literal assignments.",
+                self._loc(stmt),
+            )
+
+        return EnumIR(name=node.name, variants=tuple(variants), location=self._loc(node))
 
     def _parse_model(self, node: ast.ClassDef) -> ModelIR:
-        """Parse a Pydantic BaseModel or BaseSettings class into a ModelIR."""
+        """Parse a Pydantic BaseModel, BaseSettings, or inherited model class."""
         base_names = [base.id for base in node.bases if isinstance(base, ast.Name)]
-        is_settings = "BaseSettings" in base_names
-        if "BaseModel" not in base_names and not is_settings:
+        if not base_names or "object" in base_names:
             raise TypeCheckError(
-                f"Class '{node.name}' must inherit from Pydantic 'BaseModel' or 'BaseSettings'.",
+                f"Class '{node.name}' must inherit from Pydantic 'BaseModel', "
+                "'BaseSettings', or another Pydantic model.",
                 self._loc(node),
             )
+
+        is_settings = "BaseSettings" in base_names
+        custom_bases = tuple(
+            base for base in base_names if base not in {"BaseModel", "BaseSettings"}
+        )
 
         fields: list[FieldIR] = []
         for stmt in node.body:
@@ -339,6 +476,7 @@ class StrictPythonParser:
             name=node.name,
             fields=tuple(fields),
             is_settings=is_settings,
+            base_models=custom_bases,
             location=self._loc(node),
         )
 
@@ -386,6 +524,7 @@ class StrictPythonParser:
         le: int | float | None = None
         min_length: int | None = None
         max_length: int | None = None
+        pattern: str | None = None
 
         for kw in call.keywords:
             if kw.arg == "default":
@@ -403,6 +542,13 @@ class StrictPythonParser:
                 min_length = self._extract_int(kw.value)
             elif kw.arg == "max_length":
                 max_length = self._extract_int(kw.value)
+            elif kw.arg == "pattern":
+                if not isinstance(kw.value, ast.Constant) or not isinstance(kw.value.value, str):
+                    raise TypeCheckError(
+                        "Field 'pattern' constraint must be a string literal.",
+                        self._loc(kw),
+                    )
+                pattern = kw.value.value
             elif kw.arg in {"description", "title", "examples"}:
                 continue
             else:
@@ -418,6 +564,7 @@ class StrictPythonParser:
             le=le,
             min_length=min_length,
             max_length=max_length,
+            pattern=pattern,
         )
 
     def _extract_number(self, node: ast.expr) -> int | float:
@@ -449,13 +596,13 @@ class StrictPythonParser:
         raise TypeCheckError("Field length constraint must be an integer literal.", self._loc(node))
 
     def _try_parse_route(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> RouteIR | None:
-        """Parse a FastAPI route decorator if present on a function definition."""
+        """Parse a FastAPI app or APIRouter route decorator if present."""
         if not node.decorator_list:
             return None
 
         if len(node.decorator_list) > 1:
             raise UnsupportedSyntaxError(
-                f"Multiple decorators on '{node.name}' are not supported in PyCast MVP.",
+                f"Multiple decorators on '{node.name}' are not supported in PyCast.",
                 self._loc(node),
             )
 
@@ -467,14 +614,17 @@ class StrictPythonParser:
         ):
             raise UnsupportedSyntaxError(
                 f"Unsupported decorator on '{node.name}'. "
-                "Only FastAPI route decorators are supported.",
+                "Only FastAPI/APIRouter route decorators are supported.",
                 self._loc(decorator),
             )
 
-        if self._app_var is None or decorator.func.value.id != self._app_var:
+        owner_var = decorator.func.value.id
+        is_app = self._app_var is not None and owner_var == self._app_var
+        is_router = owner_var in self._router_prefixes
+        if not is_app and not is_router:
             raise UnsupportedSyntaxError(
-                f"Decorator '{decorator.func.value.id}.{decorator.func.attr}' "
-                "does not match FastAPI app.",
+                f"Decorator '{owner_var}.{decorator.func.attr}' "
+                "does not match FastAPI app or APIRouter.",
                 self._loc(decorator),
             )
 
@@ -509,6 +659,7 @@ class StrictPythonParser:
             path=path,
             handler=handler,
             status_code=status_code,
+            router_var=owner_var if is_router else None,
             location=self._loc(node),
         )
 
@@ -557,17 +708,27 @@ class StrictPythonParser:
             py_type = self._parse_type(arg.annotation)
             default_expr: ExprIR | None = None
             depends_on: str | None = None
+            is_header = False
+            header_alias: str | None = None
+
             if index >= default_offset:
                 default_node = defaults[index - default_offset]
                 depends_on = self._try_extract_depends(default_node)
                 if depends_on is None:
-                    default_expr = self._parse_expr(default_node)
+                    header_info = self._try_extract_header(default_node)
+                    if header_info is not None:
+                        is_header = True
+                        default_expr, header_alias = header_info
+                    else:
+                        default_expr = self._parse_expr(default_node)
             params.append(
                 ParamIR(
                     name=arg.arg,
                     py_type=py_type,
                     default=default_expr,
                     depends_on=depends_on,
+                    header_alias=header_alias,
+                    is_header=is_header,
                     location=self._loc(arg),
                 )
             )
@@ -588,6 +749,34 @@ class StrictPythonParser:
             return node.args[0].id
         return None
 
+    def _try_extract_header(self, node: ast.expr) -> tuple[ExprIR | None, str | None] | None:
+        """Extract default value and optional alias from FastAPI Header(...)."""
+        if (
+            not isinstance(node, ast.Call)
+            or not isinstance(node.func, ast.Name)
+            or node.func.id != "Header"
+        ):
+            return None
+
+        default_expr: ExprIR | None = None
+        alias: str | None = None
+
+        if node.args:
+            first_arg = node.args[0]
+            if not (isinstance(first_arg, ast.Constant) and first_arg.value is Ellipsis):
+                default_expr = self._parse_expr(first_arg)
+
+        for kw in node.keywords:
+            if kw.arg == "default":
+                if not (isinstance(kw.value, ast.Constant) and kw.value.value is Ellipsis):
+                    default_expr = self._parse_expr(kw.value)
+            elif kw.arg == "alias":
+                if not isinstance(kw.value, ast.Constant) or not isinstance(kw.value.value, str):
+                    raise TypeCheckError("Header alias must be a string literal.", self._loc(kw))
+                alias = kw.value.value
+
+        return default_expr, alias
+
     def _parse_block(self, stmts: list[ast.stmt], declared_vars: set[str]) -> list[StatementIR]:
         """Parse a sequence of statements tracking declared local variables."""
         parsed: list[StatementIR] = []
@@ -607,11 +796,13 @@ class StrictPythonParser:
             return self._parse_aug_assign(node, declared_vars)
         if isinstance(node, ast.Return):
             value = self._parse_expr(node.value) if node.value is not None else None
-            return ReturnStmt(value=value)
+            return ReturnStmt(value=value, location=self._loc(node))
         if isinstance(node, ast.Raise):
             return self._parse_raise(node)
         if isinstance(node, ast.If):
             return self._parse_if(node, declared_vars)
+        if isinstance(node, ast.Match):
+            return self._parse_match(node, declared_vars)
         if isinstance(node, ast.While):
             return WhileStmt(
                 condition=self._parse_expr(node.test),
@@ -625,6 +816,29 @@ class StrictPythonParser:
         raise UnsupportedSyntaxError(
             f"Unsupported statement '{type(node).__name__}'.",
             self._loc(node),
+        )
+
+    def _parse_match(self, node: ast.Match, declared_vars: set[str]) -> MatchStmt:
+        """Parse Python 3.10+ match/case statements into MatchStmt IR."""
+        subject = self._parse_expr(node.subject)
+        cases: list[MatchCaseIR] = []
+        for case in node.cases:
+            pattern = self._parse_match_pattern(case.pattern)
+            body = tuple(self._parse_block(case.body, set(declared_vars)))
+            cases.append(MatchCaseIR(pattern=pattern, body=body))
+        return MatchStmt(subject=subject, cases=tuple(cases))
+
+    def _parse_match_pattern(self, pattern: ast.pattern) -> ExprIR | None:
+        """Parse a literal, enum attribute, or wildcard '_' match pattern."""
+        if isinstance(pattern, ast.MatchAs) and pattern.name is None and pattern.pattern is None:
+            return None
+        if isinstance(pattern, ast.MatchValue):
+            return self._parse_expr(pattern.value)
+        if isinstance(pattern, ast.MatchSingleton):
+            return LiteralExpr(value=pattern.value)
+        raise UnsupportedSyntaxError(
+            f"Unsupported match pattern '{type(pattern).__name__}'.",
+            self._loc(pattern),
         )
 
     def _parse_ann_assign(self, node: ast.AnnAssign, declared_vars: set[str]) -> VarDeclStmt:
@@ -642,7 +856,12 @@ class StrictPythonParser:
         py_type = self._parse_type(node.annotation)
         value = self._parse_expr(node.value)
         declared_vars.add(node.target.id)
-        return VarDeclStmt(name=node.target.id, py_type=py_type, value=value)
+        return VarDeclStmt(
+            name=node.target.id,
+            py_type=py_type,
+            value=value,
+            location=self._loc(node),
+        )
 
     def _parse_assign(self, node: ast.Assign, declared_vars: set[str]) -> AssignStmt:
         """Allow reassignment only to already-declared typed variables."""
@@ -658,7 +877,11 @@ class StrictPythonParser:
                 f"(e.g. '{var_name}: int = ...').",
                 self._loc(node),
             )
-        return AssignStmt(name=var_name, value=self._parse_expr(node.value))
+        return AssignStmt(
+            name=var_name,
+            value=self._parse_expr(node.value),
+            location=self._loc(node),
+        )
 
     def _parse_aug_assign(self, node: ast.AugAssign, declared_vars: set[str]) -> AugAssignStmt:
         """Parse augmented assignment such as count += 1."""
@@ -682,6 +905,7 @@ class StrictPythonParser:
             name=node.target.id,
             operator=operator,
             value=self._parse_expr(node.value),
+            location=self._loc(node),
         )
 
     def _parse_raise(self, node: ast.Raise) -> RaiseHttpExceptionStmt:
@@ -719,7 +943,11 @@ class StrictPythonParser:
         if detail is None:
             detail = LiteralExpr(value="HTTP error")
 
-        return RaiseHttpExceptionStmt(status_code=status_code, detail=detail)
+        return RaiseHttpExceptionStmt(
+            status_code=status_code,
+            detail=detail,
+            location=self._loc(node),
+        )
 
     def _parse_if(self, node: ast.If, declared_vars: set[str]) -> IfStmt:
         """Parse an if/elif/else statement."""
@@ -786,18 +1014,20 @@ class StrictPythonParser:
                     "Use a concrete type or Pydantic model.",
                     self._loc(annotation),
                 )
-            if name in {"list", "List", "dict", "Dict", "Optional"}:
+            if name in {"list", "List", "dict", "Dict", "Optional", "Union", "SharedState"}:
                 raise TypeCheckError(
                     f"Generic type '{name}' must specify type parameters (e.g. 'list[int]').",
                     self._loc(annotation),
                 )
             primitive = PRIMITIVE_TYPE_MAP.get(name)
             if primitive is not None:
+                if primitive == PrimitiveKind.DATABASE:
+                    self._uses_database = True
                 return PrimitiveType(primitive)
             return ModelRefType(name=name)
 
         if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-            return self._parse_union_optional(annotation)
+            return self._parse_union_type(annotation)
 
         if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name):
             return self._parse_generic_type(annotation.value.id, annotation.slice, annotation)
@@ -807,8 +1037,8 @@ class StrictPythonParser:
             self._loc(annotation),
         )
 
-    def _parse_union_optional(self, node: ast.BinOp) -> OptionalType:
-        """Parse PEP 604 'T | None' or 'None | T' union as OptionalType."""
+    def _parse_union_type(self, node: ast.BinOp) -> PyType:
+        """Parse PEP 604 'T | None' as OptionalType or 'A | B' as UnionType."""
         left = self._parse_type(node.left)
         right = self._parse_type(node.right)
         none_type = PrimitiveType(PrimitiveKind.NONE)
@@ -816,15 +1046,27 @@ class StrictPythonParser:
             return OptionalType(inner=left)
         if left == none_type and right != none_type:
             return OptionalType(inner=right)
-        raise TypeCheckError(
-            "Union types are only supported as Optional ('T | None') in PyCast MVP.",
-            self._loc(node),
-        )
+        return UnionType(variants=(left, right))
 
     def _parse_generic_type(self, name: str, slice_node: ast.expr, node: ast.AST) -> PyType:
         """Parse generic type subscripts such as list[T], dict[K, V], Optional[T]."""
         if name == "Optional":
             return OptionalType(inner=self._parse_type(slice_node))
+        if name == "SharedState":
+            self._uses_shared_state = True
+            return SharedStateType(inner=self._parse_type(slice_node))
+        if name == "Union":
+            if not isinstance(slice_node, ast.Tuple) or len(slice_node.elts) < 2:
+                raise TypeCheckError(
+                    "Union type requires at least 2 type arguments.",
+                    self._loc(node),
+                )
+            variants = tuple(self._parse_type(el) for el in slice_node.elts)
+            none_type = PrimitiveType(PrimitiveKind.NONE)
+            if len(variants) == 2 and none_type in variants:
+                inner = variants[0] if variants[1] == none_type else variants[1]
+                return OptionalType(inner=inner)
+            return UnionType(variants=variants)
         if name in {"list", "List"}:
             return ListType(element=self._parse_type(slice_node))
         if name in {"dict", "Dict"}:
@@ -891,8 +1133,25 @@ class StrictPythonParser:
         if isinstance(node, ast.Attribute):
             return AttributeExpr(target=self._parse_expr(node.value), attribute=node.attr)
 
+        if isinstance(node, ast.Subscript):
+            return self._parse_subscript(node)
+
         if isinstance(node, ast.List):
             return ListLiteralExpr(elements=tuple(self._parse_expr(el) for el in node.elts))
+
+        if isinstance(node, ast.Dict):
+            entries: list[tuple[ExprIR, ExprIR]] = []
+            for key, val in zip(node.keys, node.values, strict=True):
+                if key is None:
+                    raise UnsupportedSyntaxError(
+                        "Dict unpacking is not supported.",
+                        self._loc(node),
+                    )
+                entries.append((self._parse_expr(key), self._parse_expr(val)))
+            return DictLiteralExpr(entries=tuple(entries))
+
+        if isinstance(node, ast.ListComp):
+            return self._parse_list_comp(node)
 
         if isinstance(node, ast.JoinedStr):
             return self._parse_fstring(node)
@@ -908,8 +1167,45 @@ class StrictPythonParser:
             self._loc(node),
         )
 
+    def _parse_subscript(self, node: ast.Subscript) -> ExprIR:
+        """Parse indexing (items[0]) and slicing (items[1:3]) expressions."""
+        target = self._parse_expr(node.value)
+        if isinstance(node.slice, ast.Slice):
+            if node.slice.step is not None:
+                raise UnsupportedSyntaxError("Slice step is not supported.", self._loc(node))
+            start = self._parse_expr(node.slice.lower) if node.slice.lower is not None else None
+            stop = self._parse_expr(node.slice.upper) if node.slice.upper is not None else None
+            return SliceExpr(target=target, start=start, stop=stop)
+        return IndexExpr(target=target, index=self._parse_expr(node.slice))
+
+    def _parse_list_comp(self, node: ast.ListComp) -> ListCompExpr:
+        """Parse single-generator list comprehension [expr for x in iter if cond]."""
+        if len(node.generators) != 1:
+            raise UnsupportedSyntaxError(
+                "Only single-generator list comprehensions are supported.",
+                self._loc(node),
+            )
+        gen = node.generators[0]
+        if not isinstance(gen.target, ast.Name):
+            raise UnsupportedSyntaxError(
+                "List comprehension target must be a variable name.",
+                self._loc(gen),
+            )
+        if len(gen.ifs) > 1:
+            raise UnsupportedSyntaxError(
+                "List comprehension supports at most one 'if' filter.",
+                self._loc(gen),
+            )
+        condition = self._parse_expr(gen.ifs[0]) if gen.ifs else None
+        return ListCompExpr(
+            element=self._parse_expr(node.elt),
+            target=gen.target.id,
+            iterable=self._parse_expr(gen.iter),
+            condition=condition,
+        )
+
     def _parse_compare(self, node: ast.Compare) -> ExprIR:
-        """Parse comparison expressions including 'is None' and 'is not None'."""
+        """Parse comparison expressions including 'is None', 'is not None', and 'in'."""
         if len(node.ops) != 1 or len(node.comparators) != 1:
             raise UnsupportedSyntaxError("Chained comparisons are not supported.", self._loc(node))
         op = node.ops[0]
@@ -944,20 +1240,8 @@ class StrictPythonParser:
                 raise UnsupportedSyntaxError("Unsupported f-string component.", self._loc(value))
         return FStringExpr(template="".join(template_parts), args=tuple(args))
 
-    def _parse_call(self, node: ast.Call) -> CallExpr:
-        """Parse function and Pydantic model constructor calls."""
-        if isinstance(node.func, ast.Name):
-            callee = node.func.id
-            if callee in FORBIDDEN_DYNAMIC_CALLS:
-                raise UnsupportedSyntaxError(
-                    f"Dynamic builtin '{callee}()' is forbidden in PyCast.",
-                    self._loc(node),
-                )
-        elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-            callee = f"{node.func.value.id}.{node.func.attr}"
-        else:
-            raise UnsupportedSyntaxError("Unsupported call target.", self._loc(node))
-
+    def _parse_call(self, node: ast.Call) -> ExprIR:
+        """Parse function, method, httpx, or Pydantic model constructor calls."""
         positional = tuple(self._parse_expr(arg) for arg in node.args)
         keywords: list[tuple[str, ExprIR]] = []
         for kw in node.keywords:
@@ -968,8 +1252,36 @@ class StrictPythonParser:
                 )
             keywords.append((kw.arg, self._parse_expr(kw.value)))
 
-        return CallExpr(
-            callee=callee,
-            positional_args=positional,
-            keyword_args=tuple(keywords),
-        )
+        if isinstance(node.func, ast.Name):
+            callee = node.func.id
+            if callee in FORBIDDEN_DYNAMIC_CALLS:
+                raise UnsupportedSyntaxError(
+                    f"Dynamic builtin '{callee}()' is forbidden in PyCast.",
+                    self._loc(node),
+                )
+            return CallExpr(
+                callee=callee,
+                positional_args=positional,
+                keyword_args=tuple(keywords),
+            )
+
+        if isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "httpx":
+                self._uses_httpx = True
+                return CallExpr(
+                    callee=f"httpx.{node.func.attr}",
+                    positional_args=positional,
+                    keyword_args=tuple(keywords),
+                )
+            if keywords:
+                raise UnsupportedSyntaxError(
+                    f"Method call '.{node.func.attr}()' does not support keyword arguments.",
+                    self._loc(node),
+                )
+            return MethodCallExpr(
+                receiver=self._parse_expr(node.func.value),
+                method=node.func.attr,
+                args=positional,
+            )
+
+        raise UnsupportedSyntaxError("Unsupported call target.", self._loc(node))
