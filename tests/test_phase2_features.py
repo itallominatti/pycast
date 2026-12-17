@@ -19,12 +19,18 @@ def test_compiles_multifile_modular_api_with_settings_depends_and_cors(tmp_path:
     cargo_toml = (out_dir / "Cargo.toml").read_text(encoding="utf-8")
     assert 'tower-http = { version = "0.5", features = ["cors"] }' in cargo_toml
 
+    assert (out_dir / "src" / "config.rs").is_file()
+    assert (out_dir / "src" / "schemas.rs").is_file()
+    config_rs = (out_dir / "src" / "config.rs").read_text(encoding="utf-8")
     main_rs = result.main_rs
+
+    assert "pub mod config;" in main_rs
+    assert "pub mod schemas;" in main_rs
     assert "use tower_http::cors::{Any, CorsLayer};" in main_rs
-    assert "pub struct AppSettings" in main_rs
-    assert "pub fn from_env() -> Self" in main_rs
-    assert 'std::env::var("APP_ENV")' in main_rs
-    assert 'std::env::var("MAX_ITEMS")' in main_rs
+    assert "pub struct AppSettings" in config_rs
+    assert "pub fn from_env() -> Self" in config_rs
+    assert 'std::env::var("APP_ENV")' in config_rs
+    assert 'std::env::var("MAX_ITEMS")' in config_rs
     assert "return AppSettings::from_env();" in main_rs
     assert "let settings: AppSettings = get_settings();" in main_rs
     assert "CorsLayer::new()" in main_rs

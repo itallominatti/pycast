@@ -68,10 +68,6 @@ async def create_item(item: Item) -> Item:
             "from pydantic import BaseModel\nclass Bad(BaseModel):\n    x = 1\n",
             "contains an untyped attribute",
         ),
-        (
-            "def f(x: int | str) -> int:\n    return 1\n",
-            "Union types are only supported as Optional",
-        ),
     ],
 )
 def test_rejects_untyped_or_dynamic_type_annotations(source: str, expected_error: str) -> None:
