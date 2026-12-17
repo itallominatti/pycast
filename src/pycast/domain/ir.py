@@ -308,12 +308,21 @@ class FieldValidatorIR:
 
 
 @dataclass(frozen=True)
+class SerializerMethodIR:
+    """DRF SerializerMethodField backed by a get_<field>(self) method."""
+
+    field_name: str
+    func: FunctionIR
+
+
+@dataclass(frozen=True)
 class ModelIR:
-    """Pydantic BaseModel or BaseSettings definition mapped to a Rust struct."""
+    """Pydantic BaseModel, BaseSettings, or DRF Serializer mapped to a Rust struct."""
 
     name: str
     fields: tuple[FieldIR, ...]
     validators: tuple[FieldValidatorIR, ...] = ()
+    computed_methods: tuple[SerializerMethodIR, ...] = ()
     is_settings: bool = False
     base_models: tuple[str, ...] = ()
     source_module: str | None = None
@@ -376,6 +385,10 @@ class RouteIR:
     status_code: int = 200
     router_var: str | None = None
     requires_auth: bool = False
+    throttle_rpm: int | None = None
+    uses_request_user: bool = False
+    uses_request_query_params: bool = False
+    uses_request_meta: bool = False
     location: SourceLocation | None = None
 
 
@@ -430,3 +443,4 @@ class ModuleIR:
     uses_shared_state: bool = False
     uses_jwt: bool = False
     uses_multipart: bool = False
+    uses_throttle: bool = False
