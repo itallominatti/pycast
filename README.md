@@ -1,24 +1,19 @@
 # PyCast
 
-**PyCast** is a strict typed Python (**FastAPI + Pydantic**) to native **Rust (Axum + Tokio + Serde)** compiler.
+**PyCast** compiles strictly typed Python (**FastAPI + Pydantic**, **Django REST Framework**, and **`@dataclass`/OOP domain modules**) into **native Rust** (**Axum + Tokio + Serde + SQLx**) packaged as zero-Python Docker images (`--distroless` ~25 MB) or native **PyO3 + Maturin** Python extensions (`--pyo3`).
 
-Instead of trying to emulate Python's dynamic runtime, PyCast enforces **100% static typing** at compile time — rejecting untyped variables, missing return types, `Any`, and dynamic builtins (`eval`, `exec`, `getattr`, etc.) — and compiles your models, validation constraints, and FastAPI routes directly into a standalone Rust binary + multi-stage Docker image.
+## Key Capabilities
 
-## Features
-
-- **Strict Type Checker**: Fails fast with `file:line:col` diagnostics if any parameter, return type, model field, or local variable lacks a concrete type annotation, or uses `Any` / dynamic Python constructs.
-- **Pydantic `BaseModel` & `BaseSettings` → Rust `struct` + `serde`**:
-  - Supports `int`, `float`, `str`, `bool`, `Optional[T]` / `T | None`, `list[T]`, `dict[K, V]`, nested models, and default values.
-  - Compiles `Field(gt=..., ge=..., lt=..., le=..., min_length=..., max_length=...)` constraints into native Rust `validate()` methods returning HTTP `422`.
-  - Compiles `BaseSettings` subclasses into `from_env()` loaders reading typed environment variables via `std::env::var`.
-- **FastAPI → Axum 0.7 + Tokio**:
-  - Compiles `@app.get`, `@app.post`, `@app.put`, `@app.delete` routes, path parameters, query parameters, JSON body models, custom `status_code`, and `HTTPException`.
-  - Supports dependency injection via `Depends(...)` with compile-time provider return-type checking.
-  - Supports `CORSMiddleware` compiled to `tower-http`'s `CorsLayer`.
-- **Multi-File Projects**:
-  - Automatically resolves and compiles local project module imports (`config.py`, `schemas.py`, etc.) into a single Rust binary.
-- **Zero-Python Docker Output**:
-  - Emits `Cargo.toml`, `src/main.rs`, `Dockerfile` (multi-stage `rust:1-slim-bookworm` → `debian:bookworm-slim`), and `.dockerignore`.
+- **Strict Static Type & Expression Checker (`pycast check`)**: Rejects untyped parameters, returns, and local variables, `Any`, dynamic builtins (`eval`, `exec`, `getattr`), and expression type mismatches (`1 + "a"`) before `rustc` ever runs.
+- **FastAPI + Pydantic → Axum 0.7 + Tokio + Serde**:
+  - Multi-file projects (`src/<mod>.rs` submodules), `APIRouter`, `Depends` chains, `Header`, `Cookie`, `UploadFile` (`Multipart`), `BackgroundTasks` (`tokio::spawn`), strict `CORSMiddleware`, `BaseSettings`, `Field` constraints + regex `pattern`, `EmailStr`, `Literal`, `Enum`, `UUID`, `datetime`, `Decimal`, `Union`, and `@field_validator`.
+- **Django & DRF Plugin**:
+  - `models.Model` + QuerySets (`all`, `filter`, `get`, `count`, `Q`, `F`, `annotate`, `Subquery`, `OuterRef`, `order_by`, `select_related`, `prefetch_related`) + automatic `migrations/0001_initial.sql`.
+  - `Serializer`/`ModelSerializer`, `SerializerMethodField`, `@api_view`, `APIView`, `ViewSet`, `ModelViewSet`, `DefaultRouter`, `@action`, `IsAuthenticated`, custom `BasePermission`, `UserRateThrottle` (`429`), `PageNumberPagination`, `SearchFilter`/`OrderingFilter`, and `request.user`/`query_params`/`META`.
+- **Extensible Plugin Architecture (`pycast.plugins` entry_points)**:
+  - Built-in plugins: `redis`, `boto3` (`aws-sdk-s3`/`sqs`), `pandas` (`polars`), `sqlalchemy`/`sqlmodel` (`sqlx`), `celery` (`lapin`), `django_ses` (`aws-sdk-sesv2`), `nh3` (`ammonia`), `PIL` (`image`), `openpyxl` (`calamine`/`rust_xlsxwriter`), `apscheduler` (`tokio-cron-scheduler`), `appstoreserverlibrary` (X.509 ES256 JWS).
+- **Production DevSecOps**:
+  - `--distroless` (`gcr.io/distroless/cc-debian12:nonroot`, no shell), `--auditable` (`cargo-auditable` ELF metadata for Trivy/Grype), `--lockfile Cargo.lock` (`--locked`), `--db-backend sqlite|postgres`, `--ca-cert`, and `--pyo3`.
 
 ## Quickstart
 
@@ -26,20 +21,31 @@ Instead of trying to emulate Python's dynamic runtime, PyCast enforces **100% st
 pip install -e ".[dev]"
 
 pycast check examples/users_api/app.py
-pycast build examples/users_api/app.py -o dist/users_api --name users_api
+pycast build examples/users_api/app.py -o dist/users_api --name users_api --distroless --auditable
 ```
 
-Build and run the compiled native Rust API with Docker:
+Compile, build, and run in one command:
 
 ```bash
-docker build -t users-api dist/users_api
-docker run --rm -p 8000:8000 users-api
+pycast run examples/users_api/app.py --distroless -p 8000
+```
+
+Compile a pure Python domain module into a native PyO3 Rust extension:
+
+```bash
+pycast build domain_math.py -o dist/elite_core --name elite_core --pyo3
+```
+
+## Reproducible Benchmark (FastAPI vs DRF vs PyCast)
+
+```bash
+python benchmarks/run_benchmark.py --requests 400 --concurrency 16
 ```
 
 ## Development
 
 ```bash
-ruff check src tests
+ruff check src tests examples benchmarks
 mypy src tests
 pytest
 ```
