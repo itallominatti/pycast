@@ -40,6 +40,7 @@ from pycast.domain.ir import (
     ReturnStmt,
     RouteIR,
     RouterIncludeIR,
+    SerializerMethodIR,
     SliceExpr,
     StatementIR,
     TryExceptStmt,
@@ -162,9 +163,20 @@ class StrictPythonParser:
         self._app_var: str | None = None
         self._router_prefixes: dict[str, str] = {}
         self._router_includes: list[RouterIncludeIR] = []
-        self._drf_api_views: dict[str, tuple[list[HttpMethod], FunctionIR, bool, int]] = {}
-        self._drf_class_views: dict[str, list[tuple[HttpMethod, str, FunctionIR, bool, int]]] = {}
+        self._drf_api_views: dict[
+            str, tuple[list[HttpMethod], FunctionIR, bool, int, int | None, bool, bool, bool]
+        ] = {}
+        self._drf_class_views: dict[
+            str,
+            list[tuple[HttpMethod, str, FunctionIR, bool, int, int | None, bool, bool, bool]],
+        ] = {}
         self._drf_url_bindings: list[tuple[str, str, bool]] = []
+        self._drf_routers: set[str] = set()
+        self._drf_paginations: dict[str, int] = {}
+        self._drf_throttles: dict[str, int] = {
+            "UserRateThrottle": 60,
+            "AnonRateThrottle": 30,
+        }
         self._local_imports: list[str] = []
         self._imported_modules: set[str] = set()
         self._cors: CorsConfig | None = None
@@ -173,6 +185,7 @@ class StrictPythonParser:
         self._uses_shared_state: bool = False
         self._uses_jwt: bool = False
         self._uses_multipart: bool = False
+        self._uses_throttle: bool = False
 
     def parse(self, source: str, module_name: str) -> ModuleIR:
         """Parse Python source text into a validated ModuleIR."""
@@ -203,13 +216,16 @@ class StrictPythonParser:
             if isinstance(node, ast.Expr) and (
                 self._try_parse_middleware(node.value)
                 or self._try_parse_include_router(node.value)
+                or self._try_parse_drf_router_register(node.value)
             ):
                 continue
             if isinstance(node, ast.ClassDef):
                 parsed_enum = self._try_parse_enum(node)
                 if parsed_enum is not None:
                     enums.append(parsed_enum)
-                elif self._try_parse_drf_class_view(node):
+                elif self._try_parse_drf_config_class(node) or self._try_parse_drf_class_view(
+                    node
+                ):
                     continue
                 else:
                     models.append(self._parse_model(node))
@@ -247,6 +263,7 @@ class StrictPythonParser:
             uses_shared_state=self._uses_shared_state,
             uses_jwt=self._uses_jwt,
             uses_multipart=self._uses_multipart,
+            uses_throttle=self._uses_throttle,
         )
 
     def _loc(self, node: ast.AST) -> SourceLocation:
@@ -321,9 +338,8 @@ class StrictPythonParser:
             len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
             and node.targets[0].id == "urlpatterns"
-            and isinstance(node.value, ast.List)
         ):
-            self._parse_urlpatterns(node.value)
+            self._parse_urlpatterns_expr(node.value)
             return
 
         if (
@@ -336,6 +352,9 @@ class StrictPythonParser:
             callee = node.value.func.id
             if callee == "FastAPI":
                 self._app_var = target_name
+                return
+            if callee in {"DefaultRouter", "SimpleRouter"}:
+                self._drf_routers.add(target_name)
                 return
             if callee == "APIRouter":
                 prefix = ""
@@ -356,6 +375,88 @@ class StrictPythonParser:
             "Top-level untyped assignment is not allowed. "
             "Only 'app = FastAPI(...)' or 'router = APIRouter(...)' are supported.",
             self._loc(node),
+        )
+
+    def _try_parse_drf_router_register(self, expr: ast.expr) -> bool:
+        """Recognize router.register('prefix', MyViewSet) on DRF DefaultRouter/SimpleRouter."""
+        if (
+            not isinstance(expr, ast.Call)
+            or not isinstance(expr.func, ast.Attribute)
+            or not isinstance(expr.func.value, ast.Name)
+            or expr.func.value.id not in self._drf_routers
+            or expr.func.attr != "register"
+            or len(expr.args) < 2
+            or not isinstance(expr.args[0], ast.Constant)
+            or not isinstance(expr.args[0].value, str)
+            or not isinstance(expr.args[1], ast.Name)
+        ):
+            return False
+        route_path = normalize_django_path(expr.args[0].value)
+        self._drf_url_bindings.append((route_path, expr.args[1].id, True))
+        return True
+
+    def _try_parse_drf_config_class(self, node: ast.ClassDef) -> bool:
+        """Recognize DRF PageNumberPagination and RateThrottle configuration classes."""
+        base_names = [self._extract_base_name(base) for base in node.bases]
+        if "PageNumberPagination" in base_names or "LimitOffsetPagination" in base_names:
+            page_size = 10
+            for stmt in node.body:
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and stmt.targets[0].id == "page_size"
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, int)
+                ):
+                    page_size = stmt.value.value
+            self._drf_paginations[node.name] = page_size
+            return True
+
+        if "UserRateThrottle" in base_names or "AnonRateThrottle" in base_names:
+            rpm = 60
+            for stmt in node.body:
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and stmt.targets[0].id == "rate"
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ):
+                    rpm = self._parse_throttle_rate(stmt.value.value)
+            self._drf_throttles[node.name] = rpm
+            return True
+        return False
+
+    @staticmethod
+    def _parse_throttle_rate(rate_str: str) -> int:
+        """Parse DRF throttle rate such as '10/min' or '120/hour' into requests per minute."""
+        parts = rate_str.split("/")
+        if len(parts) != 2 or not parts[0].strip().isdigit():
+            return 60
+        count = int(parts[0].strip())
+        unit = parts[1].strip().lower()
+        if unit.startswith("s"):
+            return count * 60
+        if unit.startswith("h"):
+            return max(1, count // 60)
+        return count
+
+    def _parse_urlpatterns_expr(self, expr: ast.expr) -> None:
+        """Parse urlpatterns = [...], router.urls, or [...] + router.urls."""
+        if isinstance(expr, ast.List):
+            self._parse_urlpatterns(expr)
+            return
+        if isinstance(expr, ast.Attribute) and expr.attr == "urls":
+            return
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            self._parse_urlpatterns_expr(expr.left)
+            self._parse_urlpatterns_expr(expr.right)
+            return
+        raise UnsupportedSyntaxError(
+            "urlpatterns must be a list of path(...) calls and/or router.urls.",
+            self._loc(expr),
         )
 
     def _parse_urlpatterns(self, list_node: ast.List) -> None:
@@ -391,11 +492,20 @@ class StrictPythonParser:
                 )
 
     def _resolve_drf_urlpatterns(self) -> list[RouteIR]:
-        """Bind parsed DRF function views, APIViews, and ViewSets to Django urlpatterns."""
+        """Bind parsed DRF function views, APIViews, GenericViews, and ViewSets to URLs."""
         resolved: list[RouteIR] = []
         for base_path, target_name, is_class_view in self._drf_url_bindings:
             if not is_class_view and target_name in self._drf_api_views:
-                methods, handler, requires_auth, status_code = self._drf_api_views[target_name]
+                (
+                    methods,
+                    handler,
+                    requires_auth,
+                    status_code,
+                    throttle_rpm,
+                    uses_user,
+                    uses_qp,
+                    uses_meta,
+                ) = self._drf_api_views[target_name]
                 for index, method in enumerate(methods):
                     fn_name = handler.name if index == 0 else f"{handler.name}_{method.value}"
                     bound_handler = FunctionIR(
@@ -413,13 +523,25 @@ class StrictPythonParser:
                             handler=bound_handler,
                             status_code=status_code,
                             requires_auth=requires_auth,
+                            throttle_rpm=throttle_rpm,
+                            uses_request_user=uses_user,
+                            uses_request_query_params=uses_qp,
+                            uses_request_meta=uses_meta,
                             location=handler.location,
                         )
                     )
             elif is_class_view and target_name in self._drf_class_views:
-                for method, suffix, handler, requires_auth, status_code in self._drf_class_views[
-                    target_name
-                ]:
+                for (
+                    method,
+                    suffix,
+                    handler,
+                    requires_auth,
+                    status_code,
+                    throttle_rpm,
+                    uses_user,
+                    uses_qp,
+                    uses_meta,
+                ) in self._drf_class_views[target_name]:
                     full_path = (
                         f"{base_path.rstrip('/')}/{suffix.lstrip('/')}" if suffix else base_path
                     )
@@ -430,15 +552,40 @@ class StrictPythonParser:
                             handler=handler,
                             status_code=status_code,
                             requires_auth=requires_auth,
+                            throttle_rpm=throttle_rpm,
+                            uses_request_user=uses_user,
+                            uses_request_query_params=uses_qp,
+                            uses_request_meta=uses_meta,
                             location=handler.location,
                         )
                     )
         return resolved
 
+    @staticmethod
+    def _detect_request_attrs(stmts: list[ast.stmt]) -> tuple[bool, bool, bool]:
+        """Detect whether a DRF handler accesses request.user, query_params, or META."""
+        uses_user = False
+        uses_qp = False
+        uses_meta = False
+        for node in ast.walk(ast.Module(body=stmts, type_ignores=[])):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "request"
+            ):
+                if node.attr == "user":
+                    uses_user = True
+                elif node.attr == "query_params":
+                    uses_qp = True
+                elif node.attr == "META":
+                    uses_meta = True
+        return uses_user, uses_qp, uses_meta
+
     def _try_parse_drf_api_view(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-        """Parse DRF @api_view(['GET', ...]) with optional @permission_classes([...])."""
+        """Parse DRF @api_view with optional @permission_classes and @throttle_classes."""
         methods: list[HttpMethod] | None = None
         requires_auth = False
+        throttle_rpm: int | None = None
 
         for decorator in node.decorator_list:
             if (
@@ -464,10 +611,24 @@ class StrictPythonParser:
                     if isinstance(el, ast.Name) and el.id == "IsAuthenticated":
                         requires_auth = True
                         self._uses_jwt = True
+            elif (
+                isinstance(decorator, ast.Call)
+                and isinstance(decorator.func, ast.Name)
+                and decorator.func.id == "throttle_classes"
+                and decorator.args
+                and isinstance(decorator.args[0], ast.List)
+            ):
+                for el in decorator.args[0].elts:
+                    if isinstance(el, ast.Name) and el.id in self._drf_throttles:
+                        throttle_rpm = self._drf_throttles[el.id]
+                        self._uses_throttle = True
 
         if methods is None:
             return False
 
+        uses_user, uses_qp, uses_meta = self._detect_request_attrs(node.body)
+        if uses_user:
+            self._uses_jwt = True
         clean_args = [arg for arg in node.args.args if arg.arg != "request"]
         status_code = self._detect_response_status(node.body)
         stripped_fn = ast.FunctionDef(
@@ -487,19 +648,44 @@ class StrictPythonParser:
         )
         ast.copy_location(stripped_fn, node)
         handler = self._parse_function(stripped_fn)
-        self._drf_api_views[node.name] = (methods, handler, requires_auth, status_code)
+        self._drf_api_views[node.name] = (
+            methods,
+            handler,
+            requires_auth,
+            status_code,
+            throttle_rpm,
+            uses_user,
+            uses_qp,
+            uses_meta,
+        )
         return True
 
     def _try_parse_drf_class_view(self, node: ast.ClassDef) -> bool:
-        """Parse DRF APIView or ViewSet classes into method-bound handlers."""
+        """Parse DRF APIView, GenericViews, ViewSet, and ModelViewSet classes."""
         base_names = [self._extract_base_name(base) for base in node.bases]
+        generic_bases = {
+            "ListAPIView",
+            "CreateAPIView",
+            "ListCreateAPIView",
+            "RetrieveAPIView",
+            "RetrieveUpdateDestroyAPIView",
+        }
         is_api_view = "APIView" in base_names
+        is_generic = any(b in generic_bases for b in base_names)
         is_viewset = "ViewSet" in base_names or "ModelViewSet" in base_names
-        if not is_api_view and not is_viewset:
+        is_model_viewset = "ModelViewSet" in base_names
+        if not is_api_view and not is_viewset and not is_generic:
             return False
 
         requires_auth = False
-        entries: list[tuple[HttpMethod, str, FunctionIR, bool, int]] = []
+        throttle_rpm: int | None = None
+        serializer_class: str | None = None
+        table_name: str | None = None
+        entries: list[
+            tuple[HttpMethod, str, FunctionIR, bool, int, int | None, bool, bool, bool]
+        ] = []
+        defined_actions: set[str] = set()
+
         viewset_map: dict[str, tuple[HttpMethod, str, int]] = {
             "list": (HttpMethod.GET, "", 200),
             "create": (HttpMethod.POST, "", 201),
@@ -510,35 +696,98 @@ class StrictPythonParser:
         }
 
         for stmt in node.body:
-            if (
-                isinstance(stmt, ast.Assign)
-                and len(stmt.targets) == 1
-                and isinstance(stmt.targets[0], ast.Name)
-                and stmt.targets[0].id == "permission_classes"
-                and isinstance(stmt.value, ast.List)
-            ):
+            if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1):
+                continue
+            if not isinstance(stmt.targets[0], ast.Name):
+                continue
+            attr = stmt.targets[0].id
+            if attr == "permission_classes" and isinstance(stmt.value, ast.List):
                 for el in stmt.value.elts:
                     if isinstance(el, ast.Name) and el.id == "IsAuthenticated":
                         requires_auth = True
                         self._uses_jwt = True
+            elif attr == "throttle_classes" and isinstance(stmt.value, ast.List):
+                for el in stmt.value.elts:
+                    if isinstance(el, ast.Name) and el.id in self._drf_throttles:
+                        throttle_rpm = self._drf_throttles[el.id]
+                        self._uses_throttle = True
+            elif attr == "serializer_class" and isinstance(stmt.value, ast.Name):
+                serializer_class = stmt.value.id
+            elif (
+                attr == "table_name"
+                and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)
+            ):
+                table_name = stmt.value.value
 
         for stmt in node.body:
             if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
+            action_info = self._try_extract_drf_action(stmt)
+            if action_info is not None:
+                act_methods, act_suffix = action_info
+                uses_user, uses_qp, uses_meta = self._detect_request_attrs(stmt.body)
+                if uses_user:
+                    self._uses_jwt = True
+                detected_status = self._detect_response_status(stmt.body, default=200)
+                clean_args = [arg for arg in stmt.args.args if arg.arg not in {"self", "request"}]
+                for idx, act_method in enumerate(act_methods):
+                    h_name = (
+                        f"{node.name.lower()}_{stmt.name}"
+                        if idx == 0
+                        else f"{node.name.lower()}_{stmt.name}_{act_method.value}"
+                    )
+                    stripped = ast.FunctionDef(
+                        name=h_name,
+                        args=ast.arguments(
+                            posonlyargs=[],
+                            args=clean_args,
+                            kwonlyargs=[],
+                            kw_defaults=[],
+                            defaults=stmt.args.defaults,
+                        ),
+                        body=stmt.body,
+                        decorator_list=[],
+                        returns=stmt.returns,
+                        type_comment=None,
+                        type_params=[],
+                    )
+                    ast.copy_location(stripped, stmt)
+                    handler = self._parse_function(stripped)
+                    entries.append(
+                        (
+                            act_method,
+                            act_suffix,
+                            handler,
+                            requires_auth,
+                            detected_status,
+                            throttle_rpm,
+                            uses_user,
+                            uses_qp,
+                            uses_meta,
+                        )
+                    )
+                continue
+
             method_name = stmt.name.lower()
             suffix = ""
             default_status = 200
-            if is_api_view:
+            if is_api_view or is_generic:
                 try:
                     http_method = HttpMethod(method_name)
                 except ValueError:
                     continue
+                defined_actions.add(method_name)
             else:
                 mapped = viewset_map.get(method_name)
                 if mapped is None:
                     continue
                 http_method, suffix, default_status = mapped
+                defined_actions.add(method_name)
 
+            uses_user, uses_qp, uses_meta = self._detect_request_attrs(stmt.body)
+            if uses_user:
+                self._uses_jwt = True
             detected_status = self._detect_response_status(stmt.body, default=default_status)
             clean_args = [arg for arg in stmt.args.args if arg.arg not in {"self", "request"}]
             handler_name = f"{node.name.lower()}_{stmt.name}"
@@ -559,10 +808,196 @@ class StrictPythonParser:
             )
             ast.copy_location(stripped, stmt)
             handler = self._parse_function(stripped)
-            entries.append((http_method, suffix, handler, requires_auth, detected_status))
+            entries.append(
+                (
+                    http_method,
+                    suffix,
+                    handler,
+                    requires_auth,
+                    detected_status,
+                    throttle_rpm,
+                    uses_user,
+                    uses_qp,
+                    uses_meta,
+                )
+            )
+
+        if (is_model_viewset or is_generic) and serializer_class is not None:
+            resolved_table = (
+                table_name or f"{serializer_class.lower().replace('serializer', '')}s"
+            )
+            entries.extend(
+                self._synthesize_drf_crud_handlers(
+                    node.name,
+                    base_names,
+                    serializer_class,
+                    resolved_table,
+                    defined_actions,
+                    requires_auth,
+                    throttle_rpm,
+                )
+            )
 
         self._drf_class_views[node.name] = entries
         return True
+
+    def _try_extract_drf_action(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef,
+    ) -> tuple[list[HttpMethod], str] | None:
+        """Parse DRF @action(detail=True/False, methods=['post'], url_path='...')."""
+        for decorator in node.decorator_list:
+            if (
+                isinstance(decorator, ast.Call)
+                and isinstance(decorator.func, ast.Name)
+                and decorator.func.id == "action"
+            ):
+                detail = False
+                methods = [HttpMethod.GET]
+                url_path = node.name.replace("_", "-")
+                for kw in decorator.keywords:
+                    if kw.arg == "detail" and isinstance(kw.value, ast.Constant):
+                        detail = bool(kw.value.value)
+                    elif kw.arg == "methods" and isinstance(kw.value, ast.List):
+                        methods = [
+                            HttpMethod(el.value.lower())
+                            for el in kw.value.elts
+                            if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                        ]
+                    elif (
+                        kw.arg == "url_path"
+                        and isinstance(kw.value, ast.Constant)
+                        and isinstance(kw.value.value, str)
+                    ):
+                        url_path = kw.value.value.strip("/")
+                suffix = f"{{pk}}/{url_path}" if detail else url_path
+                return methods, suffix
+        return None
+
+    def _synthesize_drf_crud_handlers(
+        self,
+        class_name: str,
+        base_names: list[str],
+        serializer_class: str,
+        table_name: str,
+        defined_actions: set[str],
+        requires_auth: bool,
+        throttle_rpm: int | None,
+    ) -> list[tuple[HttpMethod, str, FunctionIR, bool, int, int | None, bool, bool, bool]]:
+        """Auto-generate SQLx CRUD handlers for ModelViewSet / ListCreateAPIView."""
+        synthesized: list[
+            tuple[HttpMethod, str, FunctionIR, bool, int, int | None, bool, bool, bool]
+        ] = []
+        db_param = ParamIR(name="db", py_type=PrimitiveType(PrimitiveKind.DATABASE))
+        pk_param = ParamIR(name="pk", py_type=PrimitiveType(PrimitiveKind.INT))
+        model_ref = ModelRefType(name=serializer_class)
+
+        want_list = any(
+            b in {"ModelViewSet", "ListAPIView", "ListCreateAPIView"} for b in base_names
+        )
+        want_retrieve = any(
+            b in {"ModelViewSet", "RetrieveAPIView", "RetrieveUpdateDestroyAPIView"}
+            for b in base_names
+        )
+        want_destroy = any(
+            b in {"ModelViewSet", "RetrieveUpdateDestroyAPIView"} for b in base_names
+        )
+
+        if want_list and "list" not in defined_actions and "get" not in defined_actions:
+            self._uses_database = True
+            list_fn = FunctionIR(
+                name=f"{class_name.lower()}_list",
+                params=(db_param,),
+                return_type=ListType(element=model_ref),
+                body=(
+                    ReturnStmt(
+                        value=MethodCallExpr(
+                            receiver=VarExpr("db"),
+                            method="fetch_all_as",
+                            args=(
+                                VarExpr(serializer_class),
+                                LiteralExpr(f"SELECT * FROM {table_name}"),
+                            ),
+                        )
+                    ),
+                ),
+                is_async=True,
+            )
+            synthesized.append(
+                (HttpMethod.GET, "", list_fn, requires_auth, 200, throttle_rpm, False, False, False)
+            )
+
+        if want_retrieve and "retrieve" not in defined_actions:
+            self._uses_database = True
+            ret_fn = FunctionIR(
+                name=f"{class_name.lower()}_retrieve",
+                params=(pk_param, db_param),
+                return_type=model_ref,
+                body=(
+                    ReturnStmt(
+                        value=MethodCallExpr(
+                            receiver=VarExpr("db"),
+                            method="fetch_one_as",
+                            args=(
+                                VarExpr(serializer_class),
+                                LiteralExpr(f"SELECT * FROM {table_name} WHERE id = $1"),
+                                ListLiteralExpr(elements=(VarExpr("pk"),)),
+                            ),
+                        )
+                    ),
+                ),
+                is_async=True,
+            )
+            synthesized.append(
+                (
+                    HttpMethod.GET,
+                    "{pk}",
+                    ret_fn,
+                    requires_auth,
+                    200,
+                    throttle_rpm,
+                    False,
+                    False,
+                    False,
+                )
+            )
+
+        if want_destroy and "destroy" not in defined_actions and "delete" not in defined_actions:
+            self._uses_database = True
+            del_fn = FunctionIR(
+                name=f"{class_name.lower()}_destroy",
+                params=(pk_param, db_param),
+                return_type=PrimitiveType(PrimitiveKind.NONE),
+                body=(
+                    ExprStmt(
+                        expr=MethodCallExpr(
+                            receiver=VarExpr("db"),
+                            method="execute",
+                            args=(
+                                LiteralExpr(f"DELETE FROM {table_name} WHERE id = $1"),
+                                ListLiteralExpr(elements=(VarExpr("pk"),)),
+                            ),
+                        )
+                    ),
+                    ReturnStmt(value=None),
+                ),
+                is_async=True,
+            )
+            synthesized.append(
+                (
+                    HttpMethod.DELETE,
+                    "{pk}",
+                    del_fn,
+                    requires_auth,
+                    204,
+                    throttle_rpm,
+                    False,
+                    False,
+                    False,
+                )
+            )
+
+        return synthesized
 
     @staticmethod
     def _extract_base_name(base: ast.expr) -> str:
@@ -741,6 +1176,8 @@ class StrictPythonParser:
 
         fields: list[FieldIR] = []
         validators: list[FieldValidatorIR] = []
+        computed_methods: list[SerializerMethodIR] = []
+        method_field_names: set[str] = set()
         for stmt in node.body:
             if self._is_docstring_stmt(stmt) or isinstance(stmt, ast.Pass):
                 continue
@@ -750,11 +1187,42 @@ class StrictPythonParser:
                 fields.append(self._parse_model_field(stmt))
                 continue
             if is_drf_serializer and isinstance(stmt, ast.Assign):
+                if self._is_serializer_method_field(stmt):
+                    assert isinstance(stmt.targets[0], ast.Name)
+                    method_field_names.add(stmt.targets[0].id)
+                    continue
                 drf_field = self._try_parse_drf_serializer_field(stmt)
                 if drf_field is not None:
                     fields.append(drf_field)
                     continue
             if isinstance(stmt, ast.FunctionDef):
+                if is_drf_serializer and stmt.name.startswith("get_"):
+                    target_field = stmt.name[4:]
+                    if target_field in method_field_names:
+                        clean_args = [a for a in stmt.args.args if a.arg != "self"]
+                        stripped_m = ast.FunctionDef(
+                            name=stmt.name,
+                            args=ast.arguments(
+                                posonlyargs=[],
+                                args=clean_args,
+                                kwonlyargs=[],
+                                kw_defaults=[],
+                                defaults=[],
+                            ),
+                            body=stmt.body,
+                            decorator_list=[],
+                            returns=stmt.returns,
+                            type_comment=None,
+                            type_params=[],
+                        )
+                        ast.copy_location(stripped_m, stmt)
+                        computed_methods.append(
+                            SerializerMethodIR(
+                                field_name=target_field,
+                                func=self._parse_function(stripped_m),
+                            )
+                        )
+                        continue
                 validator = self._try_parse_field_validator(stmt)
                 if validator is not None:
                     validators.append(validator)
@@ -774,9 +1242,19 @@ class StrictPythonParser:
             name=node.name,
             fields=tuple(fields),
             validators=tuple(validators),
+            computed_methods=tuple(computed_methods),
             is_settings=is_settings,
             base_models=custom_bases,
             location=self._loc(node),
+        )
+
+    def _is_serializer_method_field(self, node: ast.Assign) -> bool:
+        """Return True when assignment declares a DRF SerializerMethodField."""
+        return (
+            len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Call)
+            and self._extract_base_name(node.value.func) == "SerializerMethodField"
         )
 
     def _try_parse_drf_serializer_field(self, node: ast.Assign) -> FieldIR | None:
@@ -1584,6 +2062,13 @@ class StrictPythonParser:
                 and node.attr in DRF_STATUS_CODES
             ):
                 return LiteralExpr(value=DRF_STATUS_CODES[node.attr])
+            if isinstance(node.value, ast.Name) and node.value.id == "request":
+                if node.attr == "user":
+                    return VarExpr(name="__req_user")
+                if node.attr == "query_params":
+                    return VarExpr(name="__req_query")
+                if node.attr == "META":
+                    return VarExpr(name="__req_meta")
             return AttributeExpr(target=self._parse_expr(node.value), attribute=node.attr)
 
         if isinstance(node, ast.Subscript):

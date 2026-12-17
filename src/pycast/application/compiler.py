@@ -100,6 +100,7 @@ class PyCastCompiler:
         uses_shared_state = entry_module.uses_shared_state
         uses_jwt = entry_module.uses_jwt
         uses_multipart = entry_module.uses_multipart
+        uses_throttle = entry_module.uses_throttle
 
         for dotted_name in entry_module.local_imports:
             dep_path = (base_dir.joinpath(*dotted_name.split("."))).with_suffix(".py").resolve()
@@ -152,6 +153,7 @@ class PyCastCompiler:
             uses_shared_state = uses_shared_state or dep_module.uses_shared_state
             uses_jwt = uses_jwt or dep_module.uses_jwt
             uses_multipart = uses_multipart or dep_module.uses_multipart
+            uses_throttle = uses_throttle or dep_module.uses_throttle
 
         collected_models.extend(entry_module.models)
         collected_enums.extend(entry_module.enums)
@@ -192,6 +194,7 @@ class PyCastCompiler:
             uses_shared_state=uses_shared_state,
             uses_jwt=uses_jwt,
             uses_multipart=uses_multipart,
+            uses_throttle=uses_throttle,
         )
 
     @staticmethod
