@@ -1,17 +1,21 @@
-"""Strict static type representation shared between parser and codegen."""
+"""Strict static type representation shared between parser, type checker, and codegen."""
 
 from dataclasses import dataclass
 from enum import Enum
 
 
 class PrimitiveKind(Enum):
-    """Supported primitive Python types mapped to native Rust types."""
+    """Supported primitive and standard-library scalar types mapped to native Rust types."""
 
     INT = "int"
     FLOAT = "float"
     STR = "str"
     BOOL = "bool"
     NONE = "None"
+    UUID = "UUID"
+    DATETIME = "datetime"
+    DECIMAL = "Decimal"
+    DATABASE = "Database"
 
 
 class PyType:
@@ -24,7 +28,7 @@ class PyType:
 
 @dataclass(frozen=True)
 class PrimitiveType(PyType):
-    """Primitive scalar type."""
+    """Primitive or stdlib scalar type."""
 
     kind: PrimitiveKind
 
@@ -36,6 +40,10 @@ class PrimitiveType(PyType):
             PrimitiveKind.STR: "String",
             PrimitiveKind.BOOL: "bool",
             PrimitiveKind.NONE: "()",
+            PrimitiveKind.UUID: "uuid::Uuid",
+            PrimitiveKind.DATETIME: "chrono::DateTime<chrono::Utc>",
+            PrimitiveKind.DECIMAL: "rust_decimal::Decimal",
+            PrimitiveKind.DATABASE: "sqlx::SqlitePool",
         }
         return mapping[self.kind]
 
@@ -75,11 +83,33 @@ class DictType(PyType):
 
 
 @dataclass(frozen=True)
+class SharedStateType(PyType):
+    """Thread-safe shared mutable state equivalent to Arc<RwLock<T>>."""
+
+    inner: PyType
+
+    def to_rust(self) -> str:
+        """Return Rust Arc<RwLock<T>>."""
+        return f"std::sync::Arc<tokio::sync::RwLock<{self.inner.to_rust()}>>"
+
+
+@dataclass(frozen=True)
+class UnionType(PyType):
+    """Untagged union type serialized via serde_json::Value when heterogeneous."""
+
+    variants: tuple[PyType, ...]
+
+    def to_rust(self) -> str:
+        """Return serde_json::Value for heterogeneous unions."""
+        return "serde_json::Value"
+
+
+@dataclass(frozen=True)
 class ModelRefType(PyType):
-    """Reference to a Pydantic BaseModel struct."""
+    """Reference to a Pydantic BaseModel, BaseSettings, or Enum type."""
 
     name: str
 
     def to_rust(self) -> str:
-        """Return the Rust struct identifier."""
+        """Return the Rust struct or enum identifier."""
         return self.name
