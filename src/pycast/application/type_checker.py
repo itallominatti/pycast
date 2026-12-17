@@ -7,6 +7,7 @@ from pycast.domain.ir import (
     AugAssignStmt,
     BinaryExpr,
     CallExpr,
+    DjangoQuerySetExpr,
     ExprIR,
     ExprStmt,
     ForIterStmt,
@@ -260,6 +261,13 @@ class ExpressionTypeChecker:
                 expr.element, comp_scope, models, enums, functions, location
             )
             return ListType(element=elt_type) if elt_type is not None else None
+
+        if isinstance(expr, DjangoQuerySetExpr):
+            if expr.operation == "count":
+                return PrimitiveType(PrimitiveKind.INT)
+            if expr.operation == "get":
+                return ModelRefType(name=expr.model_name)
+            return ListType(element=ModelRefType(name=expr.model_name))
 
         if isinstance(expr, CallExpr):
             if expr.callee == "Response" and expr.positional_args:

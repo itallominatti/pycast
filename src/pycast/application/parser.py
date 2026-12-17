@@ -13,6 +13,7 @@ from pycast.domain.ir import (
     CorsConfig,
     DictCompExpr,
     DictLiteralExpr,
+    DjangoQuerySetExpr,
     EnumIR,
     EnumVariantIR,
     ExprIR,
@@ -1375,13 +1376,17 @@ class StrictPythonParser:
             )
 
         is_settings = "BaseSettings" in base_names
-        is_drf_serializer = "Serializer" in base_names or "ModelSerializer" in base_names
+        is_django_model = "Model" in base_names
+        is_drf_serializer = (
+            "Serializer" in base_names or "ModelSerializer" in base_names or is_django_model
+        )
         custom_bases = tuple(
             base
             for base in base_names
-            if base not in {"BaseModel", "BaseSettings", "Serializer", "ModelSerializer"}
+            if base not in {"BaseModel", "BaseSettings", "Serializer", "ModelSerializer", "Model"}
         )
 
+        db_table: str | None = f"{node.name.lower()}s" if is_django_model else None
         fields: list[FieldIR] = []
         validators: list[FieldValidatorIR] = []
         computed_methods: list[SerializerMethodIR] = []
@@ -1391,6 +1396,16 @@ class StrictPythonParser:
             if self._is_docstring_stmt(stmt) or isinstance(stmt, ast.Pass):
                 continue
             if is_drf_serializer and isinstance(stmt, ast.ClassDef) and stmt.name == "Meta":
+                for meta_stmt in stmt.body:
+                    if (
+                        isinstance(meta_stmt, ast.Assign)
+                        and len(meta_stmt.targets) == 1
+                        and isinstance(meta_stmt.targets[0], ast.Name)
+                        and meta_stmt.targets[0].id == "db_table"
+                        and isinstance(meta_stmt.value, ast.Constant)
+                        and isinstance(meta_stmt.value.value, str)
+                    ):
+                        db_table = meta_stmt.value.value
                 continue
             if isinstance(stmt, ast.AnnAssign):
                 fields.append(self._parse_model_field(stmt))
@@ -1497,6 +1512,7 @@ class StrictPythonParser:
             methods=tuple(methods),
             is_settings=is_settings,
             is_dataclass=is_dataclass,
+            db_table=db_table,
             base_models=custom_bases,
             location=self._loc(node),
         )
@@ -1533,13 +1549,13 @@ class StrictPythonParser:
         le: int | float | None = None
 
         for kw in node.value.keywords:
-            if kw.arg in {"required", "allow_null"}:
+            if kw.arg in {"required", "allow_null", "null", "blank"}:
                 if (
                     kw.arg == "required"
                     and isinstance(kw.value, ast.Constant)
                     and kw.value.value is False
                 ) or (
-                    kw.arg == "allow_null"
+                    kw.arg in {"allow_null", "null"}
                     and isinstance(kw.value, ast.Constant)
                     and kw.value.value is True
                 ):
@@ -2484,6 +2500,9 @@ class StrictPythonParser:
             )
 
         if isinstance(node.func, ast.Attribute):
+            queryset = self._try_parse_django_queryset(node)
+            if queryset is not None:
+                return queryset
             if isinstance(node.func.value, ast.Name) and (
                 node.func.value.id == "httpx"
                 or node.func.value.id in self._plugins.allowed_modules()
@@ -2507,3 +2526,57 @@ class StrictPythonParser:
             )
 
         raise UnsupportedSyntaxError("Unsupported call target.", self._loc(node))
+
+    def _try_parse_django_queryset(self, node: ast.Call) -> DjangoQuerySetExpr | None:
+        """Parse Django ORM QuerySet chains (filter, get, count, select/prefetch, order_by)."""
+        steps: list[tuple[str, list[ast.expr], list[ast.keyword]]] = []
+        curr: ast.expr = node
+        while isinstance(curr, ast.Call) and isinstance(curr.func, ast.Attribute):
+            steps.append((curr.func.attr, curr.args, curr.keywords))
+            curr = curr.func.value
+
+        if (
+            not isinstance(curr, ast.Attribute)
+            or curr.attr != "objects"
+            or not isinstance(curr.value, ast.Name)
+        ):
+            return None
+
+        model_name = curr.value.id
+        self._uses_database = True
+        operation = "all"
+        filters: list[tuple[str, ExprIR]] = []
+        order_by: list[str] = []
+        related: list[str] = []
+
+        for method, args, keywords in reversed(steps):
+            if method == "all":
+                operation = "all"
+            elif method == "count":
+                operation = "count"
+            elif method == "get":
+                operation = "get"
+                for kw in keywords:
+                    if kw.arg is not None:
+                        filters.append((kw.arg, self._parse_expr(kw.value)))
+            elif method == "filter":
+                operation = "all"
+                for kw in keywords:
+                    if kw.arg is not None:
+                        filters.append((kw.arg, self._parse_expr(kw.value)))
+            elif method == "order_by":
+                for arg in args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        order_by.append(arg.value)
+            elif method in {"select_related", "prefetch_related"}:
+                for arg in args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        related.append(arg.value)
+
+        return DjangoQuerySetExpr(
+            model_name=model_name,
+            operation=operation,
+            filters=tuple(filters),
+            order_by=tuple(order_by),
+            related=tuple(related),
+        )

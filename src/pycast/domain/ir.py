@@ -133,6 +133,17 @@ class MethodCallExpr(ExprIR):
 
 
 @dataclass(frozen=True)
+class DjangoQuerySetExpr(ExprIR):
+    """Django ORM QuerySet expression (Model.objects.filter(...).order_by(...))."""
+
+    model_name: str
+    operation: str
+    filters: tuple[tuple[str, ExprIR], ...] = ()
+    order_by: tuple[str, ...] = ()
+    related: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class CallExpr(ExprIR):
     """Function or model constructor call expression."""
 
@@ -317,7 +328,7 @@ class SerializerMethodIR:
 
 @dataclass(frozen=True)
 class ModelIR:
-    """Pydantic BaseModel, BaseSettings, DRF Serializer, or @dataclass mapped to a Rust struct."""
+    """Pydantic BaseModel, BaseSettings, DRF Serializer, Django Model, or @dataclass."""
 
     name: str
     fields: tuple[FieldIR, ...]
@@ -326,6 +337,7 @@ class ModelIR:
     methods: tuple[FunctionIR, ...] = ()
     is_settings: bool = False
     is_dataclass: bool = False
+    db_table: str | None = None
     base_models: tuple[str, ...] = ()
     source_module: str | None = None
     location: SourceLocation | None = None

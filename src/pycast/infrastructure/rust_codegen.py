@@ -13,6 +13,7 @@ from pycast.domain.ir import (
     CorsConfig,
     DictCompExpr,
     DictLiteralExpr,
+    DjangoQuerySetExpr,
     EnumIR,
     ExprIR,
     ExprStmt,
@@ -879,6 +880,7 @@ class RustCodeGenerator:
             or state_param is not None
             or needs_dep_state
             or route.throttle_rpm is not None
+            or self._module.uses_database
         ):
             extractors.append("State(pycast_state): State<PyCastAppState>")
             if route.throttle_rpm is not None:
@@ -889,6 +891,8 @@ class RustCodeGenerator:
                 )
             if db_param is not None:
                 prelude_lines.append(f"    let {db_param.name} = pycast_state.db.clone();")
+            elif self._module.uses_database:
+                prelude_lines.append("    let __pycast_db = pycast_state.db.clone();")
             if state_param is not None:
                 prelude_lines.append(
                     f"    let {state_param.name} = pycast_state.shared_state.clone();"
@@ -1528,6 +1532,9 @@ class RustCodeGenerator:
             args = ", ".join(self._emit_expr(arg) for arg in expr.args)
             return f"format!({template}, {args})"
 
+        if isinstance(expr, DjangoQuerySetExpr):
+            return self._emit_django_queryset(expr)
+
         if isinstance(expr, MethodCallExpr):
             return self._emit_method_call(expr)
 
@@ -1535,6 +1542,60 @@ class RustCodeGenerator:
             return self._emit_call(expr)
 
         return "()"
+
+    def _emit_django_queryset(self, qs: DjangoQuerySetExpr) -> str:
+        """Translate Django ORM QuerySet chains into parameterized SQLx queries."""
+        model = self._models.get(qs.model_name)
+        table = (
+            model.db_table
+            if model is not None and model.db_table is not None
+            else f"{qs.model_name.lower()}s"
+        )
+        where_parts: list[str] = []
+        binds: list[str] = []
+        for idx, (col, val_expr) in enumerate(qs.filters, start=1):
+            where_parts.append(f"{col} = ${idx}")
+            binds.append(f".bind({self._emit_value_expr(val_expr)})")
+        where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+
+        order_parts: list[str] = []
+        for field in qs.order_by:
+            if field.startswith("-"):
+                order_parts.append(f"{field[1:]} DESC")
+            else:
+                order_parts.append(f"{field} ASC")
+        order_sql = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
+
+        binds_code = "".join(binds)
+        err_map = ".map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?"
+        db_var = (
+            next(
+                (
+                    name
+                    for name, ty in self._var_types.items()
+                    if isinstance(ty, PrimitiveType) and ty.kind == PrimitiveKind.DATABASE
+                ),
+                "__pycast_db",
+            )
+        )
+
+        if qs.operation == "count":
+            sql = _escape_rust_string(f"SELECT COUNT(*) FROM {table}{where_sql}")
+            return (
+                f"sqlx::query_scalar::<_, i64>({sql}){binds_code}"
+                f".fetch_one(&{db_var}).await{err_map}"
+            )
+        if qs.operation == "get":
+            sql = _escape_rust_string(f"SELECT * FROM {table}{where_sql}")
+            return (
+                f"sqlx::query_as::<_, {qs.model_name}>({sql}){binds_code}"
+                f".fetch_one(&{db_var}).await{err_map}"
+            )
+        sql = _escape_rust_string(f"SELECT * FROM {table}{where_sql}{order_sql}")
+        return (
+            f"sqlx::query_as::<_, {qs.model_name}>({sql}){binds_code}"
+            f".fetch_all(&{db_var}).await{err_map}"
+        )
 
     def _emit_method_call(self, call: MethodCallExpr) -> str:
         """Translate common Python str, list, dict, Database, and SharedState methods to Rust."""
