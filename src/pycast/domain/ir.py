@@ -420,6 +420,7 @@ class ModuleIR:
     enums: tuple[EnumIR, ...] = ()
     submodules: tuple[SubModuleIR, ...] = ()
     local_imports: tuple[str, ...] = ()
+    imported_modules: tuple[str, ...] = ()
     router_prefixes: tuple[tuple[str, str], ...] = ()
     router_includes: tuple[RouterIncludeIR, ...] = ()
     cors: CorsConfig | None = None

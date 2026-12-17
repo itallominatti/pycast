@@ -22,6 +22,7 @@ class CargoFeatures:
     db_backend: str = "sqlite"
     has_jwt: bool = False
     has_multipart: bool = False
+    extra_deps: tuple[tuple[str, str], ...] = ()
 
 
 def sanitize_crate_name(raw_name: str) -> str:
@@ -166,6 +167,8 @@ class RustProjectEmitter:
         if features.has_database:
             backend = "postgres" if features.db_backend == "postgres" else "sqlite"
             deps.append(f'sqlx = {{ version = "0.8", features = ["runtime-tokio", "{backend}"] }}')
+        for crate_name_dep, crate_spec in features.extra_deps:
+            deps.append(f"{crate_name_dep} = {crate_spec}")
 
         deps_block = "\n".join(deps)
         return (

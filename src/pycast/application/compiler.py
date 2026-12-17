@@ -17,6 +17,7 @@ from pycast.domain.ir import (
 )
 from pycast.infrastructure.project_emitter import RustProjectEmitter
 from pycast.infrastructure.rust_codegen import RustCodeGenerator
+from pycast.plugins.registry import PluginRegistry
 
 
 @dataclass(frozen=True)
@@ -38,8 +39,9 @@ def _join_route_paths(*parts: str) -> str:
 class PyCastCompiler:
     """High-level compiler facade coordinating parsing, validation, type checking, and emission."""
 
-    def __init__(self) -> None:
-        """Initialize validator, expression type checker, and emitter collaborators."""
+    def __init__(self, plugins: PluginRegistry | None = None) -> None:
+        """Initialize validator, expression type checker, plugins, and emitter collaborators."""
+        self._plugins = plugins or PluginRegistry.with_builtins()
         self._validator = ModuleValidator()
         self._type_checker = ExpressionTypeChecker()
         self._emitter = RustProjectEmitter()
@@ -51,7 +53,7 @@ class PyCastCompiler:
         module_name: str = "app",
     ) -> ModuleIR:
         """Parse, validate, flatten inheritance, and type-check Python source text."""
-        parser = StrictPythonParser(file_path=file_path)
+        parser = StrictPythonParser(file_path=file_path, plugins=self._plugins)
         module = parser.parse(source, module_name=module_name)
         return self._finalize_module(module)
 
@@ -79,7 +81,11 @@ class PyCastCompiler:
         """Recursively parse entry module and its local Python dependencies."""
         visited.add(entry_path)
         source = entry_path.read_text(encoding="utf-8")
-        parser = StrictPythonParser(file_path=str(entry_path), base_dir=base_dir)
+        parser = StrictPythonParser(
+            file_path=str(entry_path),
+            base_dir=base_dir,
+            plugins=self._plugins,
+        )
         entry_module = parser.parse(source, module_name=entry_path.stem)
 
         submodules: list[SubModuleIR] = []
@@ -87,6 +93,7 @@ class PyCastCompiler:
         collected_enums: list[EnumIR] = []
         collected_functions: list[FunctionIR] = []
         collected_routes: list[RouteIR] = []
+        imported_modules: set[str] = set(entry_module.imported_modules)
         router_prefixes: dict[str, str] = dict(entry_module.router_prefixes)
         uses_httpx = entry_module.uses_httpx
         uses_database = entry_module.uses_database
@@ -138,6 +145,7 @@ class PyCastCompiler:
             )
             collected_functions.extend(own_funcs)
             collected_routes.extend(dep_module.routes)
+            imported_modules.update(dep_module.imported_modules)
             router_prefixes.update(dict(dep_module.router_prefixes))
             uses_httpx = uses_httpx or dep_module.uses_httpx
             uses_database = uses_database or dep_module.uses_database
@@ -175,6 +183,7 @@ class PyCastCompiler:
             routes=tuple(resolved_routes),
             submodules=tuple(submodules),
             local_imports=entry_module.local_imports,
+            imported_modules=tuple(sorted(imported_modules)),
             router_prefixes=tuple(router_prefixes.items()),
             router_includes=entry_module.router_includes,
             cors=entry_module.cors,
@@ -228,7 +237,7 @@ class PyCastCompiler:
     ) -> BuildResult:
         """Compile a Python project into a multi-module Rust Cargo project and Dockerfile."""
         module = self.check_file(source_path)
-        generator = RustCodeGenerator(module, db_backend=db_backend)
+        generator = RustCodeGenerator(module, db_backend=db_backend, plugins=self._plugins)
         main_rs = generator.generate_main_rs()
         submodule_files = generator.generate_submodules()
         crate_name = app_name or source_path.stem

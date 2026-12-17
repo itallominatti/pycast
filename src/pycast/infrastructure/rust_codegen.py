@@ -45,6 +45,7 @@ from pycast.domain.ir import (
 )
 from pycast.domain.types import (
     DictType,
+    ExternalType,
     ListType,
     LiteralType,
     ModelRefType,
@@ -56,6 +57,7 @@ from pycast.domain.types import (
     UnionType,
 )
 from pycast.infrastructure.project_emitter import CargoFeatures
+from pycast.plugins.registry import PluginRegistry
 
 
 def _escape_rust_string(value: str) -> str:
@@ -96,10 +98,17 @@ def _collect_types(py_type: PyType, kinds: set[PrimitiveKind]) -> None:
 class RustCodeGenerator:
     """Translates a validated PyCast ModuleIR into multi-module Rust source files."""
 
-    def __init__(self, module: ModuleIR, db_backend: str = "sqlite") -> None:
-        """Initialize generator with module metadata, DB backend, and symbol tables."""
+    def __init__(
+        self,
+        module: ModuleIR,
+        db_backend: str = "sqlite",
+        plugins: PluginRegistry | None = None,
+    ) -> None:
+        """Initialize generator with module metadata, DB backend, plugins, and symbol tables."""
         self._module = module
         self._db_backend = db_backend
+        self._plugins = plugins or PluginRegistry.with_builtins()
+        self._active_plugins = self._plugins.active_plugins(frozenset(module.imported_modules))
         self._models: dict[str, ModelIR] = {model.name: model for model in module.models}
         self._enums: dict[str, EnumIR] = {enum.name: enum for enum in module.enums}
         self._functions: dict[str, FunctionIR] = {func.name: func for func in module.functions}
@@ -139,6 +148,10 @@ class RustCodeGenerator:
         if PrimitiveKind.EMAIL_STR in kinds:
             has_regex = True
 
+        extra_deps: dict[str, str] = {}
+        for plugin in self._active_plugins:
+            extra_deps.update(plugin.cargo_dependencies())
+
         return CargoFeatures(
             has_routes=bool(self._module.routes),
             has_cors=self._module.cors is not None,
@@ -151,6 +164,7 @@ class RustCodeGenerator:
             db_backend=self._db_backend,
             has_jwt=self._module.uses_jwt,
             has_multipart=self._module.uses_multipart or PrimitiveKind.UPLOAD_FILE in kinds,
+            extra_deps=tuple(sorted(extra_deps.items())),
         )
 
     def generate_submodules(self) -> dict[str, str]:
@@ -194,6 +208,11 @@ class RustCodeGenerator:
 
         if self._module.uses_jwt:
             sections.append(self._emit_jwt_helper())
+
+        for plugin in self._active_plugins:
+            helper = plugin.rust_helpers()
+            if helper:
+                sections.append(helper)
 
         shared_state_type = self._find_shared_state_inner()
         if self._module.uses_database or shared_state_type is not None:
@@ -240,6 +259,8 @@ class RustCodeGenerator:
             )
         if self._module.cors is not None:
             lines.append("use tower_http::cors::{Any, CorsLayer};")
+        for plugin in self._active_plugins:
+            lines.extend(plugin.rust_imports())
         if self._module.models or self._module.enums or self._module.routes:
             lines.append("use serde::{Deserialize, Serialize};")
         lines.append("use std::collections::HashMap;")
@@ -1257,6 +1278,17 @@ class RustCodeGenerator:
         receiver_type = self._infer_expr_type(call.receiver)
         args = [self._emit_value_expr(arg) for arg in call.args]
 
+        ext_type_name = receiver_type.name if isinstance(receiver_type, ExternalType) else None
+        plugin_method = self._plugins.map_method_call(
+            receiver,
+            ext_type_name,
+            call.method,
+            args,
+            self._active_plugins,
+        )
+        if plugin_method is not None:
+            return plugin_method
+
         if isinstance(receiver_type, SharedStateType):
             if call.method == "get":
                 return f"{receiver}.read().await.clone()"
@@ -1404,6 +1436,9 @@ class RustCodeGenerator:
 
         args = [self._emit_value_expr(arg) for arg in call.positional_args]
         args.extend(self._emit_value_expr(val) for _, val in call.keyword_args)
+        plugin_call = self._plugins.map_call(call.callee, args, self._active_plugins)
+        if plugin_call is not None:
+            return plugin_call
         return f"{call.callee}({', '.join(args)})"
 
     def _emit_model_constructor(self, model: ModelIR, call: CallExpr) -> str:

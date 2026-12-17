@@ -50,6 +50,7 @@ from pycast.domain.ir import (
 )
 from pycast.domain.types import (
     DictType,
+    ExternalType,
     ListType,
     LiteralType,
     ModelRefType,
@@ -60,6 +61,7 @@ from pycast.domain.types import (
     SharedStateType,
     UnionType,
 )
+from pycast.plugins.registry import PluginRegistry
 
 ALLOWED_IMPORT_MODULES = frozenset(
     {
@@ -141,14 +143,21 @@ UNARY_OP_MAP: dict[type[ast.unaryop], str] = {
 class StrictPythonParser:
     """Parses strictly typed Python source code into a PyCast ModuleIR."""
 
-    def __init__(self, file_path: str, base_dir: Path | None = None) -> None:
-        """Initialize parser bound to a source file path and optional project root."""
+    def __init__(
+        self,
+        file_path: str,
+        base_dir: Path | None = None,
+        plugins: PluginRegistry | None = None,
+    ) -> None:
+        """Initialize parser bound to a source file path, project root, and plugin registry."""
         self._file_path = file_path
         self._base_dir = base_dir.resolve() if base_dir is not None else None
+        self._plugins = plugins or PluginRegistry.with_builtins()
         self._app_var: str | None = None
         self._router_prefixes: dict[str, str] = {}
         self._router_includes: list[RouterIncludeIR] = []
         self._local_imports: list[str] = []
+        self._imported_modules: set[str] = set()
         self._cors: CorsConfig | None = None
         self._uses_httpx: bool = False
         self._uses_database: bool = False
@@ -214,6 +223,7 @@ class StrictPythonParser:
             functions=tuple(functions),
             routes=tuple(routes),
             local_imports=tuple(self._local_imports),
+            imported_modules=tuple(sorted(self._imported_modules)),
             router_prefixes=tuple(self._router_prefixes.items()),
             router_includes=tuple(self._router_includes),
             cors=self._cors,
@@ -242,11 +252,13 @@ class StrictPythonParser:
         )
 
     def _validate_import(self, node: ast.Import | ast.ImportFrom) -> None:
-        """Ensure only PyCast-supported or local project modules are imported."""
+        """Ensure only PyCast-supported, plugin, or local project modules are imported."""
+        allowed = ALLOWED_IMPORT_MODULES | self._plugins.allowed_modules()
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
-                if root in ALLOWED_IMPORT_MODULES:
+                if root in allowed:
+                    self._imported_modules.add(root)
                     if root == "httpx":
                         self._uses_httpx = True
                     continue
@@ -255,15 +267,15 @@ class StrictPythonParser:
                     continue
                 raise UnsupportedSyntaxError(
                     f"Unsupported import '{alias.name}'. "
-                    "PyCast supports typing, pydantic, pydantic_settings, fastapi, "
-                    "enum, uuid, datetime, decimal, httpx, pycast.runtime, and local modules.",
+                    "Register a PyCastPlugin to map this library to a Rust crate.",
                     self._loc(node),
                 )
             return
 
         full_module = node.module or ""
         root = full_module.split(".")[0]
-        if root in ALLOWED_IMPORT_MODULES:
+        if root in allowed:
+            self._imported_modules.add(root)
             if root == "httpx":
                 self._uses_httpx = True
             return
@@ -272,8 +284,7 @@ class StrictPythonParser:
             return
         raise UnsupportedSyntaxError(
             f"Unsupported import from '{node.module}'. "
-            "PyCast supports typing, pydantic, pydantic_settings, fastapi, "
-            "enum, uuid, datetime, decimal, httpx, pycast.runtime, and local modules.",
+            "Register a PyCastPlugin to map this library to a Rust crate.",
             self._loc(node),
         )
 
@@ -462,7 +473,7 @@ class StrictPythonParser:
 
         is_settings = "BaseSettings" in base_names
         custom_bases = tuple(
-            base for base in base_names if base not in {"BaseModel", "BaseSettings"}
+            base for base in base_names if base not in {"BaseModel", "BaseSettings", "Serializer"}
         )
 
         fields: list[FieldIR] = []
@@ -1099,6 +1110,9 @@ class StrictPythonParser:
                 if primitive == PrimitiveKind.UPLOAD_FILE:
                     self._uses_multipart = True
                 return PrimitiveType(primitive)
+            plugin_rust_type = self._plugins.map_type(name)
+            if plugin_rust_type is not None:
+                return ExternalType(name=name, rust_type=plugin_rust_type)
             return ModelRefType(name=name)
 
         if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
@@ -1379,10 +1393,14 @@ class StrictPythonParser:
             )
 
         if isinstance(node.func, ast.Attribute):
-            if isinstance(node.func.value, ast.Name) and node.func.value.id == "httpx":
-                self._uses_httpx = True
+            if isinstance(node.func.value, ast.Name) and (
+                node.func.value.id == "httpx"
+                or node.func.value.id in self._plugins.allowed_modules()
+            ):
+                if node.func.value.id == "httpx":
+                    self._uses_httpx = True
                 return CallExpr(
-                    callee=f"httpx.{node.func.attr}",
+                    callee=f"{node.func.value.id}.{node.func.attr}",
                     positional_args=positional,
                     keyword_args=tuple(keywords),
                 )

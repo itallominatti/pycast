@@ -122,6 +122,18 @@ class LiteralType(PyType):
 
 
 @dataclass(frozen=True)
+class ExternalType(PyType):
+    """Plugin-provided type mapped directly to a Rust crate type."""
+
+    name: str
+    rust_type: str
+
+    def to_rust(self) -> str:
+        """Return the plugin-mapped Rust type string."""
+        return self.rust_type
+
+
+@dataclass(frozen=True)
 class ModelRefType(PyType):
     """Reference to a Pydantic BaseModel, BaseSettings, or Enum type."""
 
