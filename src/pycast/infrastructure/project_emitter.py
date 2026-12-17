@@ -122,7 +122,7 @@ class RustProjectEmitter:
                 'ENV CARGO_HTTP_CAINFO="/etc/ssl/certs/ca-certificates.crt"\n'
             )
         return (
-            "FROM rust:1.83-slim AS builder\n"
+            "FROM rust:1-slim-bookworm AS builder\n"
             "WORKDIR /app\n"
             f"{ca_steps}"
             "COPY Cargo.toml ./\n"

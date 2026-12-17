@@ -18,7 +18,7 @@ Instead of trying to emulate Python's dynamic runtime, PyCast enforces **100% st
 - **Multi-File Projects**:
   - Automatically resolves and compiles local project module imports (`config.py`, `schemas.py`, etc.) into a single Rust binary.
 - **Zero-Python Docker Output**:
-  - Emits `Cargo.toml`, `src/main.rs`, `Dockerfile` (multi-stage `rust:1.83-slim` → `debian:bookworm-slim`), and `.dockerignore`.
+  - Emits `Cargo.toml`, `src/main.rs`, `Dockerfile` (multi-stage `rust:1-slim-bookworm` → `debian:bookworm-slim`), and `.dockerignore`.
 
 ## Quickstart
 

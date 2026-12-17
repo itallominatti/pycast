@@ -39,7 +39,7 @@ def test_compiles_example_users_api_to_rust_and_docker(tmp_path: Path) -> None:
     assert "bio: bio_value.clone()" in main_rs
 
     dockerfile = (output_dir / "Dockerfile").read_text(encoding="utf-8")
-    assert "FROM rust:1.83-slim AS builder" in dockerfile
+    assert "FROM rust:1-slim-bookworm AS builder" in dockerfile
     assert "FROM debian:bookworm-slim AS runtime" in dockerfile
     assert "/usr/local/bin/users_api" in dockerfile
 
