@@ -1,21 +1,51 @@
-"""Plugin registry coordinating library adapters across parsing and Rust codegen."""
+"""Plugin registry coordinating built-in and entry_points-discovered PyCastPlugins."""
+
+from importlib.metadata import entry_points
 
 from pycast.plugins.base import PyCastPlugin
-from pycast.plugins.drf_plugin import DrfSubsetPlugin
+from pycast.plugins.boto3_plugin import Boto3Plugin
+from pycast.plugins.celery_plugin import CeleryPlugin
+from pycast.plugins.drf_plugin import DrfPlugin
+from pycast.plugins.pandas_plugin import PandasPlugin
 from pycast.plugins.redis_plugin import RedisPlugin
+from pycast.plugins.sqlalchemy_plugin import SqlAlchemyPlugin
+
+PLUGIN_ENTRY_POINT_GROUP = "pycast.plugins"
 
 
 class PluginRegistry:
     """Manages registered PyCastPlugins and routes imports, types, calls, and Cargo deps."""
 
     def __init__(self, plugins: list[PyCastPlugin] | None = None) -> None:
-        """Initialize registry with explicit plugins or built-in defaults."""
+        """Initialize registry with explicit plugins or empty list."""
         self._plugins: list[PyCastPlugin] = list(plugins) if plugins is not None else []
 
     @classmethod
-    def with_builtins(cls) -> "PluginRegistry":
-        """Create a registry pre-loaded with official PyCast built-in plugins."""
-        return cls(plugins=[RedisPlugin(), DrfSubsetPlugin()])
+    def with_builtins(cls, discover_entry_points: bool = True) -> "PluginRegistry":
+        """Create registry pre-loaded with official plugins and optional pip entry_points."""
+        registry = cls(
+            plugins=[
+                RedisPlugin(),
+                DrfPlugin(),
+                Boto3Plugin(),
+                PandasPlugin(),
+                SqlAlchemyPlugin(),
+                CeleryPlugin(),
+            ]
+        )
+        if discover_entry_points:
+            registry.load_entry_points()
+        return registry
+
+    def load_entry_points(self, group: str = PLUGIN_ENTRY_POINT_GROUP) -> int:
+        """Discover and register third-party plugins installed via pip entry_points."""
+        loaded = 0
+        for ep in entry_points(group=group):
+            plugin_factory = ep.load()
+            plugin = plugin_factory() if callable(plugin_factory) else plugin_factory
+            self.register(plugin)
+            loaded += 1
+        return loaded
 
     def register(self, plugin: PyCastPlugin) -> None:
         """Register an additional plugin adapter."""
