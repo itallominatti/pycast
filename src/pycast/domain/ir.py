@@ -1,5 +1,7 @@
 """Intermediate Representation (IR) models for PyCast."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -97,6 +99,17 @@ class ListCompExpr(ExprIR):
     """List comprehension expression [elt for target in iter if cond]."""
 
     element: ExprIR
+    target: str
+    iterable: ExprIR
+    condition: ExprIR | None = None
+
+
+@dataclass(frozen=True)
+class DictCompExpr(ExprIR):
+    """Dictionary comprehension expression {k: v for target in iter if cond}."""
+
+    key: ExprIR
+    value: ExprIR
     target: str
     iterable: ExprIR
     condition: ExprIR | None = None
@@ -233,6 +246,14 @@ class ForIterStmt(StatementIR):
 
 
 @dataclass(frozen=True)
+class TryExceptStmt(StatementIR):
+    """Try/except statement compiled to an inline Result block."""
+
+    try_body: tuple[StatementIR, ...]
+    except_body: tuple[StatementIR, ...]
+
+
+@dataclass(frozen=True)
 class ExprStmt(StatementIR):
     """Standalone expression statement."""
 
@@ -279,11 +300,20 @@ class FieldIR:
 
 
 @dataclass(frozen=True)
+class FieldValidatorIR:
+    """Pydantic @field_validator method compiled into Rust validate()."""
+
+    field_name: str
+    func: FunctionIR
+
+
+@dataclass(frozen=True)
 class ModelIR:
     """Pydantic BaseModel or BaseSettings definition mapped to a Rust struct."""
 
     name: str
     fields: tuple[FieldIR, ...]
+    validators: tuple[FieldValidatorIR, ...] = ()
     is_settings: bool = False
     base_models: tuple[str, ...] = ()
     source_module: str | None = None
@@ -318,6 +348,8 @@ class ParamIR:
     depends_on: str | None = None
     header_alias: str | None = None
     is_header: bool = False
+    cookie_alias: str | None = None
+    is_cookie: bool = False
     location: SourceLocation | None = None
 
 
@@ -394,3 +426,5 @@ class ModuleIR:
     uses_httpx: bool = False
     uses_database: bool = False
     uses_shared_state: bool = False
+    uses_jwt: bool = False
+    uses_multipart: bool = False

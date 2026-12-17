@@ -15,7 +15,10 @@ class PrimitiveKind(Enum):
     UUID = "UUID"
     DATETIME = "datetime"
     DECIMAL = "Decimal"
+    EMAIL_STR = "EmailStr"
     DATABASE = "Database"
+    BACKGROUND_TASKS = "BackgroundTasks"
+    UPLOAD_FILE = "UploadFile"
 
 
 class PyType:
@@ -43,7 +46,10 @@ class PrimitiveType(PyType):
             PrimitiveKind.UUID: "uuid::Uuid",
             PrimitiveKind.DATETIME: "chrono::DateTime<chrono::Utc>",
             PrimitiveKind.DECIMAL: "rust_decimal::Decimal",
+            PrimitiveKind.EMAIL_STR: "String",
             PrimitiveKind.DATABASE: "sqlx::SqlitePool",
+            PrimitiveKind.BACKGROUND_TASKS: "()",
+            PrimitiveKind.UPLOAD_FILE: "Vec<u8>",
         }
         return mapping[self.kind]
 
@@ -102,6 +108,17 @@ class UnionType(PyType):
     def to_rust(self) -> str:
         """Return serde_json::Value for heterogeneous unions."""
         return "serde_json::Value"
+
+
+@dataclass(frozen=True)
+class LiteralType(PyType):
+    """Restricted set of allowed string literal values compiled to String + validation."""
+
+    values: tuple[str, ...]
+
+    def to_rust(self) -> str:
+        """Return Rust String validated against allowed literal values."""
+        return "String"
 
 
 @dataclass(frozen=True)
