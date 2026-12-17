@@ -1,0 +1,121 @@
+"""Emits a complete Cargo + Docker Rust project safely to disk."""
+
+import re
+from pathlib import Path
+
+from pycast.domain.errors import PathSecurityError
+
+
+def sanitize_crate_name(raw_name: str) -> str:
+    """Normalize an application name into a valid Cargo package identifier."""
+    lowered = raw_name.lower()
+    cleaned = re.sub(r"[^a-z0-9_]+", "_", lowered).strip("_")
+    if not cleaned or not cleaned[0].isalpha():
+        return f"pycast_{cleaned or 'app'}"
+    return cleaned
+
+
+class RustProjectEmitter:
+    """Writes Cargo.toml, src/main.rs, Dockerfile, and .dockerignore to an output directory."""
+
+    def emit(
+        self,
+        output_dir: Path,
+        app_name: str,
+        main_rs: str,
+        has_routes: bool,
+        include_docker: bool = True,
+    ) -> list[Path]:
+        """Emit all generated Rust project artifacts and return written paths."""
+        crate_name = sanitize_crate_name(app_name)
+        resolved_root = output_dir.resolve()
+        resolved_root.mkdir(parents=True, exist_ok=True)
+
+        written: list[Path] = []
+        written.append(
+            self._safe_write(
+                resolved_root,
+                Path("Cargo.toml"),
+                self._cargo_toml(crate_name, has_routes),
+            )
+        )
+        written.append(
+            self._safe_write(
+                resolved_root,
+                Path("src") / "main.rs",
+                main_rs,
+            )
+        )
+        if include_docker:
+            written.append(
+                self._safe_write(
+                    resolved_root,
+                    Path("Dockerfile"),
+                    self._dockerfile(crate_name),
+                )
+            )
+            written.append(
+                self._safe_write(
+                    resolved_root,
+                    Path(".dockerignore"),
+                    self._dockerignore(),
+                )
+            )
+        return written
+
+    @staticmethod
+    def _safe_write(root: Path, relative_path: Path, content: str) -> Path:
+        """Write file ensuring target path cannot escape output root."""
+        target = (root / relative_path).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise PathSecurityError(
+                f"Refusing to write outside output directory: '{relative_path}'"
+            ) from exc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        return target
+
+    @staticmethod
+    def _cargo_toml(crate_name: str, has_routes: bool) -> str:
+        """Build Cargo.toml with Axum, Tokio, and Serde dependencies."""
+        deps = [
+            'serde = { version = "1", features = ["derive"] }',
+            'serde_json = "1"',
+        ]
+        if has_routes:
+            deps.insert(0, 'axum = "0.7"')
+            deps.insert(1, 'tokio = { version = "1", features = ["full"] }')
+        deps_block = "\n".join(deps)
+        return (
+            "[package]\n"
+            f'name = "{crate_name}"\n'
+            'version = "0.1.0"\n'
+            'edition = "2021"\n\n'
+            "[dependencies]\n"
+            f"{deps_block}\n"
+        )
+
+    @staticmethod
+    def _dockerfile(crate_name: str) -> str:
+        """Build a multi-stage Dockerfile producing a slim native Rust container."""
+        return (
+            "FROM rust:1.83-slim AS builder\n"
+            "WORKDIR /app\n"
+            "COPY Cargo.toml ./\n"
+            "COPY src ./src\n"
+            "RUN cargo build --release\n\n"
+            "FROM debian:bookworm-slim AS runtime\n"
+            "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates "
+            "&& rm -rf /var/lib/apt/lists/*\n"
+            f"COPY --from=builder /app/target/release/{crate_name} /usr/local/bin/{crate_name}\n"
+            "EXPOSE 8000\n"
+            'ENV PORT="8000"\n'
+            f'CMD ["/usr/local/bin/{crate_name}"]\n'
+        )
+
+    @staticmethod
+    def _dockerignore() -> str:
+        """Build .dockerignore excluding Cargo build artifacts."""
+        return "target/\n**/*.rs.bk\n"
