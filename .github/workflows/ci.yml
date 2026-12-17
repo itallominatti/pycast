@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  quality-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyCast and dev dependencies
+        run: pip install -e ".[dev]"
+      - name: Lint with ruff
+        run: ruff check src tests examples benchmarks
+      - name: Type-check with mypy
+        run: mypy src tests
+      - name: Run pytest suite
+        run: pytest -v
+
+  rust-docker-and-cve-audit:
+    runs-on: ubuntu-latest
+    needs: quality-and-tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
+      - name: Install PyCast
+        run: pip install -e .
+      - name: Compile FastAPI and DRF examples to Rust
+        run: |
+          pycast build examples/users_api/app.py -o dist/users_api --name users_api --distroless
+          pycast build examples/drf_api/views.py -o dist/drf_api --name drf_api --distroless
+      - name: Generate Cargo.lock and run cargo-audit
+        run: |
+          cargo generate-lockfile --manifest-path dist/users_api/Cargo.toml
+          cargo audit -f dist/users_api/Cargo.lock
+          cargo generate-lockfile --manifest-path dist/drf_api/Cargo.toml
+          cargo audit -f dist/drf_api/Cargo.lock
+      - name: Build distroless Docker image
+        run: docker build -t pycast-ci-users dist/users_api
