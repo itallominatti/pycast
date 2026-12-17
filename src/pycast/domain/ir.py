@@ -368,13 +368,14 @@ class FunctionIR:
 
 @dataclass(frozen=True)
 class RouteIR:
-    """FastAPI route definition mapped to an Axum handler."""
+    """FastAPI or DRF route definition mapped to an Axum handler."""
 
     method: HttpMethod
     path: str
     handler: FunctionIR
     status_code: int = 200
     router_var: str | None = None
+    requires_auth: bool = False
     location: SourceLocation | None = None
 
 
