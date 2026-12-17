@@ -1,9 +1,24 @@
-"""Emits a complete Cargo + Docker Rust project safely to disk."""
+"""Emits a complete multi-module Cargo + Docker Rust project safely to disk."""
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from pycast.domain.errors import PathSecurityError
+
+
+@dataclass(frozen=True)
+class CargoFeatures:
+    """Feature flags determining which crates are emitted in Cargo.toml."""
+
+    has_routes: bool = False
+    has_cors: bool = False
+    has_uuid: bool = False
+    has_datetime: bool = False
+    has_decimal: bool = False
+    has_regex: bool = False
+    has_httpx: bool = False
+    has_database: bool = False
 
 
 def sanitize_crate_name(raw_name: str) -> str:
@@ -16,15 +31,15 @@ def sanitize_crate_name(raw_name: str) -> str:
 
 
 class RustProjectEmitter:
-    """Writes Cargo.toml, src/main.rs, Dockerfile, and .dockerignore to an output directory."""
+    """Writes Cargo.toml, src/main.rs, Rust submodules, Dockerfile, and .dockerignore safely."""
 
     def emit(
         self,
         output_dir: Path,
         app_name: str,
         main_rs: str,
-        has_routes: bool,
-        has_cors: bool = False,
+        submodule_files: dict[str, str] | None = None,
+        features: CargoFeatures | None = None,
         include_docker: bool = True,
         ca_cert_pem: str | None = None,
     ) -> list[Path]:
@@ -32,13 +47,14 @@ class RustProjectEmitter:
         crate_name = sanitize_crate_name(app_name)
         resolved_root = output_dir.resolve()
         resolved_root.mkdir(parents=True, exist_ok=True)
+        crate_features = features or CargoFeatures()
 
         written: list[Path] = []
         written.append(
             self._safe_write(
                 resolved_root,
                 Path("Cargo.toml"),
-                self._cargo_toml(crate_name, has_routes, has_cors),
+                self._cargo_toml(crate_name, crate_features),
             )
         )
         written.append(
@@ -48,6 +64,15 @@ class RustProjectEmitter:
                 main_rs,
             )
         )
+        if submodule_files:
+            for mod_name, mod_code in submodule_files.items():
+                written.append(
+                    self._safe_write(
+                        resolved_root,
+                        Path("src") / f"{mod_name}.rs",
+                        mod_code,
+                    )
+                )
         if include_docker:
             has_custom_ca = ca_cert_pem is not None
             if ca_cert_pem is not None:
@@ -89,17 +114,30 @@ class RustProjectEmitter:
         return target
 
     @staticmethod
-    def _cargo_toml(crate_name: str, has_routes: bool, has_cors: bool = False) -> str:
-        """Build Cargo.toml with Axum, Tokio, Serde, and optional tower-http dependencies."""
+    def _cargo_toml(crate_name: str, features: CargoFeatures) -> str:
+        """Build Cargo.toml with only the crates required by the compiled Python project."""
         deps = [
             'serde = { version = "1", features = ["derive"] }',
             'serde_json = "1"',
         ]
-        if has_routes:
+        if features.has_routes:
             deps.insert(0, 'axum = "0.7"')
             deps.insert(1, 'tokio = { version = "1", features = ["full"] }')
-        if has_cors:
+        if features.has_cors:
             deps.append('tower-http = { version = "0.5", features = ["cors"] }')
+        if features.has_uuid:
+            deps.append('uuid = { version = "1", features = ["v4", "serde"] }')
+        if features.has_datetime:
+            deps.append('chrono = { version = "0.4", features = ["serde"] }')
+        if features.has_decimal:
+            deps.append('rust_decimal = { version = "1", features = ["serde-with-str"] }')
+        if features.has_regex:
+            deps.append('regex = "1"')
+        if features.has_httpx:
+            deps.append('reqwest = { version = "0.12", features = ["json"] }')
+        if features.has_database:
+            deps.append('sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }')
+
         deps_block = "\n".join(deps)
         return (
             "[package]\n"
