@@ -14,6 +14,7 @@ from pycast.plugins.pandas_plugin import PandasPlugin
 from pycast.plugins.redis_plugin import RedisPlugin
 from pycast.plugins.registry import PLUGIN_ENTRY_POINT_GROUP, PluginRegistry
 from pycast.plugins.sqlalchemy_plugin import SqlAlchemyPlugin
+from pycast.plugins.stdlib_plugin import StdlibPlugin
 
 __all__ = [
     "AppleIapPlugin",
@@ -31,4 +32,5 @@ __all__ = [
     "RedisPlugin",
     "SchedulerPlugin",
     "SqlAlchemyPlugin",
+    "StdlibPlugin",
 ]

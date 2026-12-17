@@ -15,6 +15,7 @@ from pycast.plugins.enterprise_plugins import (
 from pycast.plugins.pandas_plugin import PandasPlugin
 from pycast.plugins.redis_plugin import RedisPlugin
 from pycast.plugins.sqlalchemy_plugin import SqlAlchemyPlugin
+from pycast.plugins.stdlib_plugin import StdlibPlugin
 
 PLUGIN_ENTRY_POINT_GROUP = "pycast.plugins"
 
@@ -31,6 +32,7 @@ class PluginRegistry:
         """Create registry pre-loaded with official plugins and optional pip entry_points."""
         registry = cls(
             plugins=[
+                StdlibPlugin(),
                 RedisPlugin(),
                 DrfPlugin(),
                 DjangoEcosystemPlugin(),
