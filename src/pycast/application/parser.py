@@ -25,9 +25,11 @@ from pycast.domain.ir import (
     ForRangeStmt,
     FStringExpr,
     FunctionIR,
+    GeneratorExpr,
     HttpMethod,
     IfStmt,
     IndexExpr,
+    LambdaExpr,
     ListCompExpr,
     ListLiteralExpr,
     LiteralExpr,
@@ -47,13 +49,16 @@ from pycast.domain.ir import (
     RouteIR,
     RouterIncludeIR,
     SerializerMethodIR,
+    SetCompExpr,
     SliceExpr,
     StatementIR,
+    TraitIR,
     TryExceptStmt,
     UnaryExpr,
     VarDeclStmt,
     VarExpr,
     WhileStmt,
+    WithStmt,
 )
 from pycast.domain.types import (
     DictType,
@@ -162,11 +167,13 @@ class StrictPythonParser:
         file_path: str,
         base_dir: Path | None = None,
         plugins: PluginRegistry | None = None,
+        infer_types: bool = False,
     ) -> None:
         """Initialize parser bound to a source file path, project root, and plugin registry."""
         self._file_path = file_path
         self._base_dir = base_dir.resolve() if base_dir is not None else None
         self._plugins = plugins or PluginRegistry.with_builtins()
+        self._infer_types = infer_types
         self._app_var: str | None = None
         self._router_prefixes: dict[str, str] = {}
         self._router_includes: list[RouterIncludeIR] = []
@@ -219,6 +226,7 @@ class StrictPythonParser:
         self._uses_jwt: bool = False
         self._uses_multipart: bool = False
         self._uses_throttle: bool = False
+        self._uses_chrono: bool = False
 
     def parse(self, source: str, module_name: str) -> ModuleIR:
         """Parse Python source text into a validated ModuleIR."""
@@ -234,6 +242,7 @@ class StrictPythonParser:
 
         models: list[ModelIR] = []
         enums: list[EnumIR] = []
+        traits: list[TraitIR] = []
         functions: list[FunctionIR] = []
         routes: list[RouteIR] = []
 
@@ -256,12 +265,18 @@ class StrictPythonParser:
                 parsed_enum = self._try_parse_enum(node)
                 if parsed_enum is not None:
                     enums.append(parsed_enum)
-                elif self._try_parse_drf_config_class(node) or self._try_parse_drf_class_view(
-                    node
-                ):
                     continue
-                else:
-                    models.append(self._parse_model(node))
+                parsed_trait = self._try_parse_trait(node)
+                if parsed_trait is not None:
+                    traits.append(parsed_trait)
+                    continue
+                cmd_fn = self._try_parse_django_command(node)
+                if cmd_fn is not None:
+                    functions.append(cmd_fn)
+                    continue
+                if self._try_parse_drf_config_class(node) or self._try_parse_drf_class_view(node):
+                    continue
+                models.append(self._parse_model(node))
                 continue
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if self._try_parse_drf_api_view(node):
@@ -284,6 +299,7 @@ class StrictPythonParser:
             app_var=self._app_var,
             models=tuple(models),
             enums=tuple(enums),
+            traits=tuple(traits),
             permissions=tuple(self._drf_permissions.values()),
             functions=tuple(functions),
             routes=tuple(routes),
@@ -298,6 +314,7 @@ class StrictPythonParser:
             uses_jwt=self._uses_jwt,
             uses_multipart=self._uses_multipart,
             uses_throttle=self._uses_throttle,
+            uses_chrono=self._uses_chrono,
         )
 
     def _loc(self, node: ast.AST) -> SourceLocation:
@@ -1325,6 +1342,75 @@ class StrictPythonParser:
             values.append(element.value)
         return tuple(values)
 
+    def _try_parse_trait(self, node: ast.ClassDef) -> TraitIR | None:
+        """Parse ABC or Protocol classes with @abstractmethod into Rust TraitIR."""
+        base_names = [self._extract_base_name(base) for base in node.bases]
+        if "ABC" not in base_names and "Protocol" not in base_names:
+            return None
+
+        methods: list[FunctionIR] = []
+        for stmt in node.body:
+            if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            clean_args = [a for a in stmt.args.args if a.arg not in {"self", "cls"}]
+            ret_type = (
+                self._parse_type(stmt.returns)
+                if stmt.returns is not None
+                else PrimitiveType(PrimitiveKind.NONE)
+            )
+            params: list[ParamIR] = []
+            for arg in clean_args:
+                if arg.annotation is None:
+                    raise TypeCheckError(
+                        f"Abstract method '{stmt.name}' parameter '{arg.arg}' requires a type.",
+                        self._loc(arg),
+                    )
+                params.append(
+                    ParamIR(
+                        name=arg.arg,
+                        py_type=self._parse_type(arg.annotation),
+                        location=self._loc(arg),
+                    )
+                )
+            methods.append(
+                FunctionIR(
+                    name=stmt.name,
+                    params=tuple(params),
+                    return_type=ret_type,
+                    body=(),
+                    is_async=isinstance(stmt, ast.AsyncFunctionDef),
+                    location=self._loc(stmt),
+                )
+            )
+        return TraitIR(name=node.name, methods=tuple(methods), location=self._loc(node))
+
+    def _try_parse_django_command(self, node: ast.ClassDef) -> FunctionIR | None:
+        """Parse Django management BaseCommand.handle(...) into a standalone Rust function."""
+        base_names = [self._extract_base_name(base) for base in node.bases]
+        if "BaseCommand" not in base_names:
+            return None
+        for stmt in node.body:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == "handle":
+                clean_args = [a for a in stmt.args.args if a.arg != "self"]
+                stripped = ast.FunctionDef(
+                    name=f"{node.name.lower()}_handle",
+                    args=ast.arguments(
+                        posonlyargs=[],
+                        args=clean_args,
+                        kwonlyargs=[],
+                        kw_defaults=[],
+                        defaults=[],
+                    ),
+                    body=stmt.body,
+                    decorator_list=[],
+                    returns=stmt.returns or ast.Constant(value=None),
+                    type_comment=None,
+                    type_params=[],
+                )
+                ast.copy_location(stripped, stmt)
+                return self._parse_function(stripped)
+        return None
+
     def _try_parse_enum(self, node: ast.ClassDef) -> EnumIR | None:
         """Parse a Python Enum or StrEnum class if present among its bases."""
         base_names = [base.id for base in node.bases if isinstance(base, ast.Name)]
@@ -1460,15 +1546,23 @@ class StrictPythonParser:
                     if validator is not None:
                         validators.append(validator)
                         continue
-                clean_args = [a for a in stmt.args.args if a.arg != "self"]
+                decorator_kind = "method"
+                for dec in stmt.decorator_list:
+                    if isinstance(dec, ast.Name) and dec.id in {
+                        "property",
+                        "staticmethod",
+                        "classmethod",
+                    }:
+                        decorator_kind = dec.id
+                clean_args = [a for a in stmt.args.args if a.arg not in {"self", "cls"}]
                 stripped_method = (
                     ast.AsyncFunctionDef(
                         name=stmt.name,
                         args=ast.arguments(
                             posonlyargs=[],
                             args=clean_args,
-                            kwonlyargs=[],
-                            kw_defaults=[],
+                            kwonlyargs=stmt.args.kwonlyargs,
+                            kw_defaults=stmt.args.kw_defaults,
                             defaults=stmt.args.defaults,
                         ),
                         body=stmt.body,
@@ -1483,8 +1577,8 @@ class StrictPythonParser:
                         args=ast.arguments(
                             posonlyargs=[],
                             args=clean_args,
-                            kwonlyargs=[],
-                            kw_defaults=[],
+                            kwonlyargs=stmt.args.kwonlyargs,
+                            kw_defaults=stmt.args.kw_defaults,
                             defaults=stmt.args.defaults,
                         ),
                         body=stmt.body,
@@ -1495,7 +1589,18 @@ class StrictPythonParser:
                     )
                 )
                 ast.copy_location(stripped_method, stmt)
-                methods.append(self._parse_function(stripped_method))
+                parsed_m = self._parse_function(stripped_method)
+                methods.append(
+                    FunctionIR(
+                        name=parsed_m.name,
+                        params=parsed_m.params,
+                        return_type=parsed_m.return_type,
+                        body=parsed_m.body,
+                        is_async=parsed_m.is_async,
+                        decorator_kind=decorator_kind,
+                        location=parsed_m.location,
+                    )
+                )
                 continue
             if isinstance(stmt, ast.Assign):
                 raise TypeCheckError(
@@ -1743,16 +1848,25 @@ class StrictPythonParser:
 
     def _try_parse_route(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> RouteIR | None:
         """Parse a FastAPI app or APIRouter route decorator if present."""
-        if not node.decorator_list:
+        effective_decorators = [
+            dec
+            for dec in node.decorator_list
+            if not (
+                isinstance(dec, ast.Call)
+                and isinstance(dec.func, ast.Name)
+                and dec.func.id == "extend_schema"
+            )
+        ]
+        if not effective_decorators:
             return None
 
-        if len(node.decorator_list) > 1:
+        if len(effective_decorators) > 1:
             raise UnsupportedSyntaxError(
                 f"Multiple decorators on '{node.name}' are not supported in PyCast.",
                 self._loc(node),
             )
 
-        decorator = node.decorator_list[0]
+        decorator = effective_decorators[0]
         if (
             not isinstance(decorator, ast.Call)
             or not isinstance(decorator.func, ast.Attribute)
@@ -1811,19 +1925,22 @@ class StrictPythonParser:
 
     def _parse_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> FunctionIR:
         """Parse a strictly typed function definition into a FunctionIR."""
-        if node.args.vararg or node.args.kwarg or node.args.kwonlyargs:
+        if node.args.vararg or node.args.kwarg:
             raise UnsupportedSyntaxError(
-                f"Function '{node.name}' cannot use *args, **kwargs, or keyword-only args.",
+                f"Function '{node.name}' cannot use *args or **kwargs.",
                 self._loc(node),
             )
 
         if node.returns is None:
-            raise TypeCheckError(
-                f"Function '{node.name}' is missing a return type annotation.",
-                self._loc(node),
-            )
-
-        return_type = self._parse_type(node.returns)
+            if self._infer_types:
+                return_type: PyType = PrimitiveType(PrimitiveKind.NONE)
+            else:
+                raise TypeCheckError(
+                    f"Function '{node.name}' is missing a return type annotation.",
+                    self._loc(node),
+                )
+        else:
+            return_type = self._parse_type(node.returns)
         params = self._parse_params(node)
         declared_vars = {param.name for param in params}
         body = self._parse_block(node.body, declared_vars)
@@ -1838,13 +1955,20 @@ class StrictPythonParser:
         )
 
     def _parse_params(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ParamIR]:
-        """Parse all function parameters enforcing mandatory type annotations."""
+        """Parse positional and keyword-only function parameters enforcing type annotations."""
         args = node.args.args
         defaults = node.args.defaults
         default_offset = len(args) - len(defaults)
         params: list[ParamIR] = []
 
+        all_pairs: list[tuple[ast.arg, ast.expr | None]] = []
         for index, arg in enumerate(args):
+            d_node = defaults[index - default_offset] if index >= default_offset else None
+            all_pairs.append((arg, d_node))
+        for kw_arg, kw_def in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
+            all_pairs.append((kw_arg, kw_def))
+
+        for arg, default_node in all_pairs:
             if arg.annotation is None:
                 raise TypeCheckError(
                     f"Parameter '{arg.arg}' in function '{node.name}' "
@@ -1859,8 +1983,7 @@ class StrictPythonParser:
             is_cookie = False
             cookie_alias: str | None = None
 
-            if index >= default_offset:
-                default_node = defaults[index - default_offset]
+            if default_node is not None:
                 depends_on = self._try_extract_depends(default_node)
                 if depends_on is None:
                     header_info = self._try_extract_header_or_cookie(default_node, "Header")
@@ -1963,6 +2086,8 @@ class StrictPythonParser:
             return self._parse_match(node, declared_vars)
         if isinstance(node, ast.Try):
             return self._parse_try(node, declared_vars)
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            return self._parse_with(node, declared_vars)
         if isinstance(node, ast.While):
             return WhileStmt(
                 condition=self._parse_expr(node.test),
@@ -1979,12 +2104,53 @@ class StrictPythonParser:
         )
 
     def _parse_try(self, node: ast.Try, declared_vars: set[str]) -> TryExceptStmt:
-        """Parse try/except block into TryExceptStmt IR."""
+        """Parse try/except block with optional typed exception capture."""
         if not node.handlers:
             raise UnsupportedSyntaxError("try block must have an except handler.", self._loc(node))
+        handler = node.handlers[0]
+        exc_type = self._extract_base_name(handler.type) if handler.type is not None else None
+        exc_var = handler.name
+        exc_scope = set(declared_vars)
+        if exc_var is not None:
+            exc_scope.add(exc_var)
         try_body = tuple(self._parse_block(node.body, set(declared_vars)))
-        except_body = tuple(self._parse_block(node.handlers[0].body, set(declared_vars)))
-        return TryExceptStmt(try_body=try_body, except_body=except_body)
+        except_body = tuple(self._parse_block(handler.body, exc_scope))
+        return TryExceptStmt(
+            try_body=try_body,
+            except_body=except_body,
+            exception_type=exc_type or None,
+            exception_var=exc_var,
+        )
+
+    def _parse_with(
+        self,
+        node: ast.With | ast.AsyncWith,
+        declared_vars: set[str],
+    ) -> WithStmt:
+        """Parse 'with transaction.atomic():' or generic RAII context manager block."""
+        item = node.items[0]
+        is_atomic = (
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Attribute)
+            and item.context_expr.func.attr == "atomic"
+        )
+        if is_atomic:
+            self._uses_database = True
+        target_var: str | None = None
+        inner_vars = set(declared_vars)
+        if isinstance(item.optional_vars, ast.Name):
+            target_var = item.optional_vars.id
+            inner_vars.add(target_var)
+        ctx_expr = (
+            LiteralExpr(value=None) if is_atomic else self._parse_expr(item.context_expr)
+        )
+        body = tuple(self._parse_block(node.body, inner_vars))
+        return WithStmt(
+            context_expr=ctx_expr,
+            body=body,
+            target_var=target_var,
+            is_atomic_tx=is_atomic,
+        )
 
     def _parse_match(self, node: ast.Match, declared_vars: set[str]) -> MatchStmt:
         """Parse Python 3.10+ match/case statements into MatchStmt IR."""
@@ -2031,15 +2197,25 @@ class StrictPythonParser:
             location=self._loc(node),
         )
 
-    def _parse_assign(self, node: ast.Assign, declared_vars: set[str]) -> AssignStmt:
-        """Allow reassignment only to already-declared typed variables."""
+    def _parse_assign(self, node: ast.Assign, declared_vars: set[str]) -> StatementIR:
+        """Allow reassignment to declared vars, or infer type when infer_types is enabled."""
         if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
             raise UnsupportedSyntaxError(
                 "Only single-variable assignment is supported.",
                 self._loc(node),
             )
         var_name = node.targets[0].id
+        value = self._parse_expr(node.value)
         if var_name not in declared_vars:
+            if self._infer_types:
+                inferred = self._quick_infer_type(value)
+                declared_vars.add(var_name)
+                return VarDeclStmt(
+                    name=var_name,
+                    py_type=inferred,
+                    value=value,
+                    location=self._loc(node),
+                )
             raise TypeCheckError(
                 f"Variable '{var_name}' must have an explicit type annotation on first assignment "
                 f"(e.g. '{var_name}: int = ...').",
@@ -2047,9 +2223,27 @@ class StrictPythonParser:
             )
         return AssignStmt(
             name=var_name,
-            value=self._parse_expr(node.value),
+            value=value,
             location=self._loc(node),
         )
+
+    @staticmethod
+    def _quick_infer_type(expr: ExprIR) -> PyType:
+        """Infer a concrete PyType from literal or constructor expressions in --infer-types mode."""
+        if isinstance(expr, LiteralExpr):
+            if isinstance(expr.value, bool):
+                return PrimitiveType(PrimitiveKind.BOOL)
+            if isinstance(expr.value, int):
+                return PrimitiveType(PrimitiveKind.INT)
+            if isinstance(expr.value, float):
+                return PrimitiveType(PrimitiveKind.FLOAT)
+            if isinstance(expr.value, str):
+                return PrimitiveType(PrimitiveKind.STR)
+        if isinstance(expr, FStringExpr):
+            return PrimitiveType(PrimitiveKind.STR)
+        if isinstance(expr, CallExpr):
+            return ModelRefType(name=expr.callee)
+        return PrimitiveType(PrimitiveKind.STR)
 
     def _parse_aug_assign(self, node: ast.AugAssign, declared_vars: set[str]) -> AugAssignStmt:
         """Parse augmented assignment such as count += 1."""
@@ -2335,6 +2529,12 @@ class StrictPythonParser:
                 and node.attr in DRF_STATUS_CODES
             ):
                 return LiteralExpr(value=DRF_STATUS_CODES[node.attr])
+            if isinstance(node.value, ast.Name) and node.value.id == "settings":
+                self._imported_modules.add("os")
+                return CallExpr(
+                    callee="os.getenv",
+                    positional_args=(LiteralExpr(value=node.attr), LiteralExpr(value="")),
+                )
             if isinstance(node.value, ast.Name) and node.value.id == "request":
                 if node.attr == "user":
                     return VarExpr(name="__req_user")
@@ -2366,6 +2566,34 @@ class StrictPythonParser:
 
         if isinstance(node, ast.DictComp):
             return self._parse_dict_comp(node)
+
+        if isinstance(node, ast.SetComp):
+            gen = node.generators[0]
+            if not isinstance(gen.target, ast.Name):
+                raise UnsupportedSyntaxError("SetComp target must be a name.", self._loc(gen))
+            return SetCompExpr(
+                element=self._parse_expr(node.elt),
+                target=gen.target.id,
+                iterable=self._parse_expr(gen.iter),
+                condition=self._parse_expr(gen.ifs[0]) if gen.ifs else None,
+            )
+
+        if isinstance(node, ast.GeneratorExp):
+            gen = node.generators[0]
+            if not isinstance(gen.target, ast.Name):
+                raise UnsupportedSyntaxError("GeneratorExp target must be a name.", self._loc(gen))
+            return GeneratorExpr(
+                element=self._parse_expr(node.elt),
+                target=gen.target.id,
+                iterable=self._parse_expr(gen.iter),
+                condition=self._parse_expr(gen.ifs[0]) if gen.ifs else None,
+            )
+
+        if isinstance(node, ast.Lambda):
+            return LambdaExpr(
+                params=tuple(arg.arg for arg in node.args.args),
+                body=self._parse_expr(node.body),
+            )
 
         if isinstance(node, ast.JoinedStr):
             return self._parse_fstring(node)
@@ -2524,6 +2752,13 @@ class StrictPythonParser:
             )
 
         if isinstance(node.func, ast.Attribute):
+            if (
+                isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "timezone"
+                and node.func.attr == "now"
+            ):
+                self._uses_chrono = True
+                return CallExpr(callee="timezone.now")
             queryset = self._try_parse_django_queryset(node)
             if queryset is not None:
                 return queryset
@@ -2570,16 +2805,36 @@ class StrictPythonParser:
         self._uses_database = True
         operation = "all"
         filters: list[tuple[str, ExprIR]] = []
+        excludes: list[tuple[str, ExprIR]] = []
         q_filters: list[OrmFilterExpr] = []
         annotations: list[OrmAnnotationIR] = []
+        selected_fields: list[str] = []
+        update_fields: list[tuple[str, ExprIR]] = []
         order_by: list[str] = []
         related: list[str] = []
+        distinct = False
+        select_for_update = False
 
         for method, args, keywords in reversed(steps):
-            if method == "all":
-                operation = "all"
-            elif method == "count":
-                operation = "count"
+            if method in {"all", "first", "exists", "count", "delete"}:
+                operation = method
+            elif method == "distinct":
+                distinct = True
+            elif method == "select_for_update":
+                select_for_update = True
+            elif method in {"values", "values_list", "only"}:
+                for arg in args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        selected_fields.append(arg.value)
+            elif method in {"create", "update", "update_or_create"}:
+                operation = method
+                for kw in keywords:
+                    if kw.arg is not None:
+                        update_fields.append((kw.arg, self._parse_expr(kw.value)))
+            elif method == "exclude":
+                for kw in keywords:
+                    if kw.arg is not None:
+                        excludes.append((kw.arg, self._parse_expr(kw.value)))
             elif method == "get":
                 operation = "get"
                 for arg in args:
@@ -2594,7 +2849,9 @@ class StrictPythonParser:
                 for kw in keywords:
                     if kw.arg is not None:
                         filters.append((kw.arg, self._parse_expr(kw.value)))
-            elif method == "annotate":
+            elif method in {"annotate", "aggregate"}:
+                if method == "aggregate":
+                    operation = "aggregate"
                 for kw in keywords:
                     if (
                         kw.arg is not None
@@ -2625,10 +2882,15 @@ class StrictPythonParser:
             model_name=model_name,
             operation=operation,
             filters=tuple(filters),
+            excludes=tuple(excludes),
             q_filters=tuple(q_filters),
             annotations=tuple(annotations),
+            selected_fields=tuple(selected_fields),
+            update_fields=tuple(update_fields),
             order_by=tuple(order_by),
             related=tuple(related),
+            distinct=distinct,
+            select_for_update=select_for_update,
         )
 
     def _parse_q_expr(self, node: ast.expr) -> OrmFilterExpr:

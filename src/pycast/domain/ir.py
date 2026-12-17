@@ -116,6 +116,34 @@ class DictCompExpr(ExprIR):
 
 
 @dataclass(frozen=True)
+class SetCompExpr(ExprIR):
+    """Set comprehension expression {elt for target in iter if cond}."""
+
+    element: ExprIR
+    target: str
+    iterable: ExprIR
+    condition: ExprIR | None = None
+
+
+@dataclass(frozen=True)
+class GeneratorExpr(ExprIR):
+    """Generator expression (elt for target in iter if cond)."""
+
+    element: ExprIR
+    target: str
+    iterable: ExprIR
+    condition: ExprIR | None = None
+
+
+@dataclass(frozen=True)
+class LambdaExpr(ExprIR):
+    """Anonymous lambda expression compiled to a Rust closure."""
+
+    params: tuple[str, ...]
+    body: ExprIR
+
+
+@dataclass(frozen=True)
 class FStringExpr(ExprIR):
     """Formatted string literal decomposed into format template and args."""
 
@@ -169,15 +197,20 @@ class OrmAnnotationIR:
 
 @dataclass(frozen=True)
 class DjangoQuerySetExpr(ExprIR):
-    """Django ORM QuerySet expression supporting filter, Q, F, annotate, Subquery, order_by."""
+    """Django ORM QuerySet supporting filter, exclude, Q, F, annotate, Subquery, CRUD, tx."""
 
     model_name: str
     operation: str
     filters: tuple[tuple[str, ExprIR], ...] = ()
+    excludes: tuple[tuple[str, ExprIR], ...] = ()
     q_filters: tuple[OrmFilterExpr, ...] = ()
     annotations: tuple[OrmAnnotationIR, ...] = ()
+    selected_fields: tuple[str, ...] = ()
+    update_fields: tuple[tuple[str, ExprIR], ...] = ()
     order_by: tuple[str, ...] = ()
     related: tuple[str, ...] = ()
+    distinct: bool = False
+    select_for_update: bool = False
 
 
 @dataclass(frozen=True)
@@ -295,10 +328,22 @@ class ForIterStmt(StatementIR):
 
 @dataclass(frozen=True)
 class TryExceptStmt(StatementIR):
-    """Try/except statement compiled to an inline Result block."""
+    """Try/except statement compiled to an inline Result block with optional typed capture."""
 
     try_body: tuple[StatementIR, ...]
     except_body: tuple[StatementIR, ...]
+    exception_type: str | None = None
+    exception_var: str | None = None
+
+
+@dataclass(frozen=True)
+class WithStmt(StatementIR):
+    """Context manager statement (with transaction.atomic() or RAII scoped guard)."""
+
+    context_expr: ExprIR
+    body: tuple[StatementIR, ...]
+    target_var: str | None = None
+    is_atomic_tx: bool = False
 
 
 @dataclass(frozen=True)
@@ -414,14 +459,24 @@ class ParamIR:
 
 
 @dataclass(frozen=True)
+class TraitIR:
+    """Python ABC or Protocol interface compiled to a Rust pub trait."""
+
+    name: str
+    methods: tuple[FunctionIR, ...]
+    location: SourceLocation | None = None
+
+
+@dataclass(frozen=True)
 class FunctionIR:
-    """Standalone typed Python function."""
+    """Standalone typed Python function or class method."""
 
     name: str
     params: tuple[ParamIR, ...]
     return_type: PyType
     body: tuple[StatementIR, ...]
     is_async: bool = False
+    decorator_kind: str = "function"
     source_module: str | None = None
     location: SourceLocation | None = None
 
@@ -493,6 +548,7 @@ class ModuleIR:
     functions: tuple[FunctionIR, ...]
     routes: tuple[RouteIR, ...]
     enums: tuple[EnumIR, ...] = ()
+    traits: tuple[TraitIR, ...] = ()
     permissions: tuple[PermissionIR, ...] = ()
     submodules: tuple[SubModuleIR, ...] = ()
     local_imports: tuple[str, ...] = ()
@@ -506,3 +562,4 @@ class ModuleIR:
     uses_jwt: bool = False
     uses_multipart: bool = False
     uses_throttle: bool = False
+    uses_chrono: bool = False

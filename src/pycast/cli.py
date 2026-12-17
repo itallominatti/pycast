@@ -56,6 +56,11 @@ def _add_common_build_flags(cmd: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Build with cargo-auditable to embed CVE-scannable dependency metadata in ELF.",
     )
+    cmd.add_argument(
+        "--infer-types",
+        action="store_true",
+        help="Infer local variable types for unannotated assignments instead of failing strictly.",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -76,6 +81,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Validate strict typing and Pydantic/FastAPI/DRF rules without generating files.",
     )
     check_cmd.add_argument("source", type=Path, help="Path to the Python source file.")
+    check_cmd.add_argument(
+        "--infer-types",
+        action="store_true",
+        help="Infer local variable types for unannotated assignments.",
+    )
 
     build_cmd = subparsers.add_parser(
         "build",
@@ -136,7 +146,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
     try:
         if args.command == "check":
-            module = compiler.check_file(source_path)
+            module = compiler.check_file(source_path, infer_types=args.infer_types)
             print(
                 f"OK: {source_path} "
                 f"({len(module.models)} models, "
@@ -165,6 +175,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 pyo3_mode=False if is_run else args.pyo3,
                 distroless=args.distroless,
                 auditable=args.auditable,
+                infer_types=args.infer_types,
             )
             print(f"Built Rust project in {args.output.resolve()}:")
             for path in result.written_files:

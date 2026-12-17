@@ -263,9 +263,13 @@ class ExpressionTypeChecker:
             return ListType(element=elt_type) if elt_type is not None else None
 
         if isinstance(expr, DjangoQuerySetExpr):
-            if expr.operation == "count":
+            if expr.operation in {"count", "delete", "update", "aggregate"}:
                 return PrimitiveType(PrimitiveKind.INT)
-            if expr.operation == "get":
+            if expr.operation == "exists":
+                return PrimitiveType(PrimitiveKind.BOOL)
+            if expr.operation == "first":
+                return OptionalType(inner=ModelRefType(name=expr.model_name))
+            if expr.operation in {"get", "create", "update_or_create"}:
                 return ModelRefType(name=expr.model_name)
             return ListType(element=ModelRefType(name=expr.model_name))
 

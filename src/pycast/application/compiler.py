@@ -15,6 +15,7 @@ from pycast.domain.ir import (
     PermissionIR,
     RouteIR,
     SubModuleIR,
+    TraitIR,
 )
 from pycast.infrastructure.project_emitter import RustProjectEmitter
 from pycast.infrastructure.rust_codegen import RustCodeGenerator
@@ -52,18 +53,23 @@ class PyCastCompiler:
         source: str,
         file_path: str = "<memory>",
         module_name: str = "app",
+        infer_types: bool = False,
     ) -> ModuleIR:
         """Parse, validate, flatten inheritance, and type-check Python source text."""
-        parser = StrictPythonParser(file_path=file_path, plugins=self._plugins)
+        parser = StrictPythonParser(
+            file_path=file_path,
+            plugins=self._plugins,
+            infer_types=infer_types,
+        )
         module = parser.parse(source, module_name=module_name)
         return self._finalize_module(module)
 
-    def check_file(self, source_path: Path) -> ModuleIR:
+    def check_file(self, source_path: Path, infer_types: bool = False) -> ModuleIR:
         """Read, parse (including local module imports and APIRouters), and type-check a project."""
         resolved = source_path.resolve()
         base_dir = resolved.parent
         visited: set[Path] = set()
-        merged = self._load_module_graph(resolved, base_dir, visited)
+        merged = self._load_module_graph(resolved, base_dir, visited, infer_types=infer_types)
         return self._finalize_module(merged)
 
     def _finalize_module(self, module: ModuleIR) -> ModuleIR:
@@ -78,6 +84,7 @@ class PyCastCompiler:
         entry_path: Path,
         base_dir: Path,
         visited: set[Path],
+        infer_types: bool = False,
     ) -> ModuleIR:
         """Recursively parse entry module and its local Python dependencies."""
         visited.add(entry_path)
@@ -86,12 +93,14 @@ class PyCastCompiler:
             file_path=str(entry_path),
             base_dir=base_dir,
             plugins=self._plugins,
+            infer_types=infer_types,
         )
         entry_module = parser.parse(source, module_name=entry_path.stem)
 
         submodules: list[SubModuleIR] = []
         collected_models: list[ModelIR] = []
         collected_enums: list[EnumIR] = []
+        collected_traits: list[TraitIR] = []
         collected_permissions: list[PermissionIR] = []
         collected_functions: list[FunctionIR] = []
         collected_routes: list[RouteIR] = []
@@ -103,12 +112,15 @@ class PyCastCompiler:
         uses_jwt = entry_module.uses_jwt
         uses_multipart = entry_module.uses_multipart
         uses_throttle = entry_module.uses_throttle
+        uses_chrono = entry_module.uses_chrono
 
         for dotted_name in entry_module.local_imports:
             dep_path = (base_dir.joinpath(*dotted_name.split("."))).with_suffix(".py").resolve()
             if dep_path in visited:
                 continue
-            dep_module = self._load_module_graph(dep_path, base_dir, visited)
+            dep_module = self._load_module_graph(
+                dep_path, base_dir, visited, infer_types=infer_types
+            )
             mod_name = dotted_name.replace(".", "_")
 
             own_models = tuple(
@@ -143,6 +155,7 @@ class PyCastCompiler:
             collected_models.extend(own_models)
             collected_enums.extend(e for e in dep_module.enums if e.source_module is not None)
             collected_enums.extend(own_enums)
+            collected_traits.extend(dep_module.traits)
             collected_permissions.extend(dep_module.permissions)
             collected_functions.extend(
                 f for f in dep_module.functions if f.source_module is not None
@@ -157,9 +170,11 @@ class PyCastCompiler:
             uses_jwt = uses_jwt or dep_module.uses_jwt
             uses_multipart = uses_multipart or dep_module.uses_multipart
             uses_throttle = uses_throttle or dep_module.uses_throttle
+            uses_chrono = uses_chrono or dep_module.uses_chrono
 
         collected_models.extend(entry_module.models)
         collected_enums.extend(entry_module.enums)
+        collected_traits.extend(entry_module.traits)
         collected_permissions.extend(entry_module.permissions)
         collected_functions.extend(entry_module.functions)
         collected_routes.extend(entry_module.routes)
@@ -185,6 +200,7 @@ class PyCastCompiler:
             app_var=entry_module.app_var,
             models=tuple(collected_models),
             enums=tuple(collected_enums),
+            traits=tuple(collected_traits),
             permissions=tuple(collected_permissions),
             functions=tuple(collected_functions),
             routes=tuple(resolved_routes),
@@ -200,6 +216,7 @@ class PyCastCompiler:
             uses_jwt=uses_jwt,
             uses_multipart=uses_multipart,
             uses_throttle=uses_throttle,
+            uses_chrono=uses_chrono,
         )
 
     @staticmethod
@@ -217,6 +234,8 @@ class PyCastCompiler:
                 return model
             merged_fields: dict[str, FieldIR] = {}
             for base_name in model.base_models:
+                if base_name not in by_name:
+                    continue
                 parent = resolve(base_name)
                 for field in parent.fields:
                     merged_fields[field.name] = field
@@ -245,9 +264,10 @@ class PyCastCompiler:
         pyo3_mode: bool = False,
         distroless: bool = False,
         auditable: bool = False,
+        infer_types: bool = False,
     ) -> BuildResult:
         """Compile a Python project into a Rust Cargo project, Dockerfile, or PyO3 extension."""
-        module = self.check_file(source_path)
+        module = self.check_file(source_path, infer_types=infer_types)
         generator = RustCodeGenerator(module, db_backend=db_backend, plugins=self._plugins)
         crate_name = app_name or source_path.stem
 

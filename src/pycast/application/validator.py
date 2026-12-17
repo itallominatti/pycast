@@ -66,10 +66,11 @@ class ModuleValidator:
     """Performs cross-entity semantic checks on a parsed ModuleIR."""
 
     def validate(self, module: ModuleIR) -> None:
-        """Validate enums, models, inheritance, functions, dependencies, and routes."""
+        """Validate enums, traits, models, inheritance, functions, dependencies, and routes."""
         enum_names = self._validate_enums(module.enums)
-        model_names = self._validate_models(module.models, enum_names)
-        known_types = model_names | enum_names
+        trait_names = {trait.name for trait in module.traits}
+        model_names = self._validate_models(module.models, enum_names, trait_names)
+        known_types = model_names | enum_names | trait_names
         functions_by_name = self._validate_functions(module, known_types)
         self._validate_dependency_graph(functions_by_name)
         self._validate_routes(module.routes, model_names, known_types, functions_by_name)
@@ -93,8 +94,14 @@ class ModuleValidator:
                 seen_variants.add(variant.name)
         return seen
 
-    def _validate_models(self, models: tuple[ModelIR, ...], enum_names: set[str]) -> set[str]:
+    def _validate_models(
+        self,
+        models: tuple[ModelIR, ...],
+        enum_names: set[str],
+        trait_names: set[str] | None = None,
+    ) -> set[str]:
         """Ensure model names, base classes, and all field types resolve."""
+        traits = trait_names or set()
         seen: set[str] = set()
         models_by_name: dict[str, ModelIR] = {}
         for model in models:
@@ -104,10 +111,10 @@ class ModuleValidator:
             seen.add(model.name)
             models_by_name[model.name] = model
 
-        known_types = seen | enum_names
+        known_types = seen | enum_names | traits
         for model in models:
             for base in model.base_models:
-                if base not in models_by_name:
+                if base not in models_by_name and base not in traits:
                     raise ValidationError(
                         f"Model '{model.name}' inherits from unknown base model '{base}'.",
                         model.location,
@@ -138,7 +145,8 @@ class ModuleValidator:
             raise ValidationError(f"Cyclic model inheritance detected at '{name}'.", location)
         visiting.add(name)
         for base in models_by_name[name].base_models:
-            self._detect_inheritance_cycle(base, models_by_name, visiting, location)
+            if base in models_by_name:
+                self._detect_inheritance_cycle(base, models_by_name, visiting, location)
         visiting.remove(name)
 
     def _validate_functions(
