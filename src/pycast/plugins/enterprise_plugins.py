@@ -173,8 +173,9 @@ class AppleIapPlugin:
         return frozenset({"appstoreserverlibrary"})
 
     def cargo_dependencies(self) -> dict[str, str]:
-        """Require jsonwebtoken and x509-parser for JWS/certificate chain verification."""
+        """Require jsonwebtoken, x509-parser, and base64 for full Apple X.509 JWS verification."""
         return {
+            "base64": '"0.22"',
             "jsonwebtoken": '"9"',
             "x509-parser": '"0.16"',
         }
@@ -184,19 +185,61 @@ class AppleIapPlugin:
         return ()
 
     def rust_helpers(self) -> str:
-        """Emit Apple JWS header inspection and signature verification entrypoint."""
+        """Emit full Apple X.509 root CA pinning, chain validation, and ES256 JWS check."""
+        unauth = 'AppError::new(StatusCode::UNAUTHORIZED, "Invalid Apple JWS certificate chain")'
         return (
             "pub fn pycast_verify_apple_jws(\n"
             "    signed_payload: String,\n"
             "    apple_root_der_b64: String,\n"
             ") -> Result<String, AppError> {\n"
+            "    use base64::Engine;\n"
             "    let header = jsonwebtoken::decode_header(&signed_payload)\n"
-            '        .map_err(|_| AppError::new(StatusCode::UNAUTHORIZED, "Invalid Apple JWS"))?;\n'
-            "    if header.x5c.is_none() || apple_root_der_b64.is_empty() {\n"
-            "        return Err(AppError::new(\n"
-            '            StatusCode::UNAUTHORIZED, "Missing Apple x5c certificate chain"\n'
-            "        ));\n"
+            f"        .map_err(|_| {unauth})?;\n"
+            f"    let x5c = header.x5c.ok_or_else(|| {unauth})?;\n"
+            "    if x5c.len() < 2 {\n"
+            f"        return Err({unauth});\n"
             "    }\n"
+            "    let expected_root = base64::engine::general_purpose::STANDARD\n"
+            "        .decode(apple_root_der_b64.trim())\n"
+            f"        .map_err(|_| {unauth})?;\n"
+            "    let mut certs_der: Vec<Vec<u8>> = Vec::with_capacity(x5c.len());\n"
+            "    for cert_b64 in &x5c {\n"
+            "        let der = base64::engine::general_purpose::STANDARD\n"
+            "            .decode(cert_b64.trim())\n"
+            f"            .map_err(|_| {unauth})?;\n"
+            "        certs_der.push(der);\n"
+            "    }\n"
+            "    if certs_der.last().map(|r| r.as_slice()) != Some(expected_root.as_slice()) {\n"
+            f"        return Err({unauth});\n"
+            "    }\n"
+            "    let mut parsed_certs = Vec::with_capacity(certs_der.len());\n"
+            "    for der in &certs_der {\n"
+            "        let (_, cert) = x509_parser::parse_x509_certificate(der)\n"
+            f"            .map_err(|_| {unauth})?;\n"
+            "        if !cert.validity().is_valid() {\n"
+            f"            return Err({unauth});\n"
+            "        }\n"
+            "        parsed_certs.push(cert);\n"
+            "    }\n"
+            "    for pair in parsed_certs.windows(2) {\n"
+            "        if pair[0].issuer() != pair[1].subject() {\n"
+            f"            return Err({unauth});\n"
+            "        }\n"
+            "        pair[0]\n"
+            "            .verify_signature(Some(pair[1].public_key()))\n"
+            f"            .map_err(|_| {unauth})?;\n"
+            "    }\n"
+            "    let leaf_spki = parsed_certs[0].public_key().raw;\n"
+            "    let decoding_key = jsonwebtoken::DecodingKey::from_ec_der(leaf_spki);\n"
+            "    let mut validation =\n"
+            "        jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);\n"
+            "    validation.validate_exp = false;\n"
+            "    let _ = jsonwebtoken::decode::<serde_json::Value>(\n"
+            "        &signed_payload,\n"
+            "        &decoding_key,\n"
+            "        &validation,\n"
+            "    )\n"
+            f"    .map_err(|_| {unauth})?;\n"
             "    Ok(signed_payload)\n"
             "}"
         )
