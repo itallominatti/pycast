@@ -22,8 +22,10 @@ from pycast.domain.ir import (
     ForRangeStmt,
     FStringExpr,
     FunctionIR,
+    GeneratorExpr,
     IfStmt,
     IndexExpr,
+    LambdaExpr,
     ListCompExpr,
     ListLiteralExpr,
     LiteralExpr,
@@ -38,14 +40,17 @@ from pycast.domain.ir import (
     RaiseHttpExceptionStmt,
     ReturnStmt,
     RouteIR,
+    SetCompExpr,
     SliceExpr,
     StatementIR,
     SubModuleIR,
+    TraitIR,
     TryExceptStmt,
     UnaryExpr,
     VarDeclStmt,
     VarExpr,
     WhileStmt,
+    WithStmt,
 )
 from pycast.domain.types import (
     DictType,
@@ -115,6 +120,7 @@ class RustCodeGenerator:
         self._active_plugins = self._plugins.active_plugins(frozenset(module.imported_modules))
         self._models: dict[str, ModelIR] = {model.name: model for model in module.models}
         self._enums: dict[str, EnumIR] = {enum.name: enum for enum in module.enums}
+        self._traits: dict[str, TraitIR] = {trait.name: trait for trait in module.traits}
         self._functions: dict[str, FunctionIR] = {func.name: func for func in module.functions}
         self._var_types: dict[str, PyType] = {}
 
@@ -160,7 +166,7 @@ class RustCodeGenerator:
             has_routes=bool(self._module.routes),
             has_cors=self._module.cors is not None,
             has_uuid=PrimitiveKind.UUID in kinds,
-            has_datetime=PrimitiveKind.DATETIME in kinds,
+            has_datetime=PrimitiveKind.DATETIME in kinds or self._module.uses_chrono,
             has_decimal=PrimitiveKind.DECIMAL in kinds,
             has_regex=has_regex,
             has_httpx=self._module.uses_httpx,
@@ -288,6 +294,9 @@ class RustCodeGenerator:
         for enum in self._module.enums:
             if enum.source_module is None:
                 sections.append(self._emit_enum(enum))
+
+        for trait in self._module.traits:
+            sections.append(self._emit_trait(trait))
 
         for model in self._module.models:
             if model.source_module is None:
@@ -528,6 +537,17 @@ class RustCodeGenerator:
         body = "\n".join(fields)
         return f"#[derive(Clone)]\npub struct PyCastAppState {{\n{body}\n}}"
 
+    def _emit_trait(self, trait: TraitIR) -> str:
+        """Emit a Rust pub trait from a Python ABC or Protocol interface."""
+        method_sigs: list[str] = []
+        for m in trait.methods:
+            params = ", ".join(f"{p.name}: {self._rust_type(p.py_type)}" for p in m.params)
+            sep = ", " if params else ""
+            ret = self._rust_type(m.return_type)
+            method_sigs.append(f"    fn {m.name}(&self{sep}{params}) -> {ret};")
+        body = "\n".join(method_sigs)
+        return f"pub trait {trait.name} {{\n{body}\n}}"
+
     @staticmethod
     def _emit_enum(enum: EnumIR) -> str:
         """Emit a Rust serde enum matching a Python Enum class."""
@@ -589,7 +609,11 @@ class RustCodeGenerator:
             parts.append(self._emit_settings_from_env(model))
 
         if model.computed_methods or model.methods:
-            method_blocks = []
+            trait_bases = [b for b in model.base_models if b in self._traits]
+            trait_method_names = {
+                tm.name for b in trait_bases for tm in self._traits[b].methods
+            }
+            inherent_blocks: list[str] = []
             for computed in model.computed_methods:
                 fn = computed.func
                 previous_scope = self._var_types
@@ -599,15 +623,21 @@ class RustCodeGenerator:
                 finally:
                     self._var_types = previous_scope
                 ret_ty = self._rust_type(fn.return_type)
-                method_blocks.append(
+                inherent_blocks.append(
                     f"    pub fn {fn.name}(&self) -> {ret_ty} {{\n{body}\n    }}"
                 )
+            trait_impl_methods: dict[str, list[str]] = {b: [] for b in trait_bases}
             for method in model.methods:
                 async_kw = "async " if method.is_async else ""
                 m_params = ", ".join(
                     f"{p.name}: {self._rust_type(p.py_type)}" for p in method.params
                 )
-                sep = ", " if m_params else ""
+                is_static = method.decorator_kind in {"staticmethod", "classmethod"}
+                if is_static:
+                    sig_params = m_params
+                else:
+                    sep = ", " if m_params else ""
+                    sig_params = f"&self{sep}{m_params}"
                 previous_scope = self._var_types
                 self._var_types = {
                     **{f.name: f.py_type for f in model.fields},
@@ -618,11 +648,27 @@ class RustCodeGenerator:
                 finally:
                     self._var_types = previous_scope
                 ret_ty = self._rust_type(method.return_type)
-                method_blocks.append(
-                    f"    pub {async_kw}fn {method.name}(&self{sep}{m_params}) -> {ret_ty} {{\n"
-                    f"{body}\n    }}"
-                )
-            parts.append(f"impl {model.name} {{\n" + "\n\n".join(method_blocks) + "\n}")
+                if method.name in trait_method_names:
+                    for b in trait_bases:
+                        if any(tm.name == method.name for tm in self._traits[b].methods):
+                            trait_impl_methods[b].append(
+                                f"    fn {method.name}({sig_params}) -> {ret_ty} {{\n"
+                                f"{body}\n    }}"
+                            )
+                else:
+                    inherent_blocks.append(
+                        f"    pub {async_kw}fn {method.name}({sig_params}) -> {ret_ty} {{\n"
+                        f"{body}\n    }}"
+                    )
+            if inherent_blocks:
+                parts.append(f"impl {model.name} {{\n" + "\n\n".join(inherent_blocks) + "\n}")
+            for trait_name, blocks in trait_impl_methods.items():
+                if blocks:
+                    parts.append(
+                        f"impl {trait_name} for {model.name} {{\n"
+                        + "\n\n".join(blocks)
+                        + "\n}"
+                    )
 
         if self._module.routes:
             parts.append(self._emit_model_validation(model))
@@ -1296,15 +1342,46 @@ class RustCodeGenerator:
         if isinstance(stmt, TryExceptStmt):
             try_code = self._emit_statements(stmt.try_body, indent + 2, route_context)
             exc_code = self._emit_statements(stmt.except_body, indent + 2, route_context)
+            err_bind = stmt.exception_var or "_err"
             return (
                 f"{prefix}let __try_res: Result<(), AppError> = (|| {{\n"
                 f"{try_code}\n"
                 f"{prefix}    Ok(())\n"
                 f"{prefix}}})();\n"
-                f"{prefix}if __try_res.is_err() {{\n"
+                f"{prefix}if let Err({err_bind}) = __try_res {{\n"
                 f"{exc_code}\n"
                 f"{prefix}}}"
             )
+
+        if isinstance(stmt, WithStmt):
+            body_code = self._emit_statements(stmt.body, indent + 1, route_context)
+            if stmt.is_atomic_tx:
+                db_var = next(
+                    (
+                        name
+                        for name, ty in self._var_types.items()
+                        if isinstance(ty, PrimitiveType) and ty.kind == PrimitiveKind.DATABASE
+                    ),
+                    "__pycast_db",
+                )
+                err = (
+                    ".map_err(|e| AppError::new("
+                    "StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?"
+                )
+                return (
+                    f"{prefix}{{\n"
+                    f"{prefix}    let mut __tx = {db_var}.begin().await{err};\n"
+                    f"{body_code}\n"
+                    f"{prefix}    __tx.commit().await{err};\n"
+                    f"{prefix}}}"
+                )
+            ctx_code = self._emit_expr(stmt.context_expr)
+            bind_line = (
+                f"{prefix}    let {stmt.target_var} = {ctx_code};\n"
+                if stmt.target_var is not None
+                else f"{prefix}    let _ctx = {ctx_code};\n"
+            )
+            return f"{prefix}{{\n{bind_line}{body_code}\n{prefix}}}"
 
         if isinstance(stmt, WhileStmt):
             cond = self._emit_expr(stmt.condition)
@@ -1580,6 +1657,39 @@ class RustCodeGenerator:
                 f".map(|{expr.target}| ({key_code}, {val_code})).collect::<HashMap<_, _>>()"
             )
 
+        if isinstance(expr, SetCompExpr):
+            iterable = self._emit_value_expr(expr.iterable)
+            elt = self._emit_expr(expr.element)
+            if expr.condition is not None:
+                cond = self._emit_expr(expr.condition)
+                t = expr.target
+                return (
+                    f"{iterable}.into_iter()"
+                    f".filter(|{t}| {{ let {t} = {t}.clone(); {cond} }})"
+                    f".map(|{t}| {elt}).collect::<std::collections::HashSet<_>>()"
+                )
+            return (
+                f"{iterable}.into_iter()"
+                f".map(|{expr.target}| {elt}).collect::<std::collections::HashSet<_>>()"
+            )
+
+        if isinstance(expr, GeneratorExpr):
+            iterable = self._emit_value_expr(expr.iterable)
+            elt = self._emit_expr(expr.element)
+            if expr.condition is not None:
+                cond = self._emit_expr(expr.condition)
+                t = expr.target
+                return (
+                    f"{iterable}.into_iter()"
+                    f".filter(|{t}| {{ let {t} = {t}.clone(); {cond} }})"
+                    f".map(|{t}| {elt}).collect::<Vec<_>>()"
+                )
+            return f"{iterable}.into_iter().map(|{expr.target}| {elt}).collect::<Vec<_>>()"
+
+        if isinstance(expr, LambdaExpr):
+            params = ", ".join(expr.params)
+            return f"|{params}| {self._emit_expr(expr.body)}"
+
         if isinstance(expr, FStringExpr):
             template = _escape_rust_string(expr.template)
             if not expr.args:
@@ -1612,12 +1722,28 @@ class RustCodeGenerator:
             "__pycast_db",
         )
         escaped_sql = _escape_rust_string(sql_str)
-        if qs.operation == "count":
+        if qs.operation in {"count", "aggregate"}:
             return (
                 f"sqlx::query_scalar::<_, i64>({escaped_sql}){binds_code}"
                 f".fetch_one(&{db_var}).await{err_map}"
             )
-        if qs.operation == "get":
+        if qs.operation == "exists":
+            return (
+                f"sqlx::query_scalar::<_, bool>({escaped_sql}){binds_code}"
+                f".fetch_one(&{db_var}).await{err_map}"
+            )
+        if qs.operation in {"delete", "update"}:
+            return (
+                f"sqlx::query({escaped_sql}){binds_code}"
+                f".execute(&{db_var}).await"
+                f".map(|r| r.rows_affected() as i64){err_map}"
+            )
+        if qs.operation == "first":
+            return (
+                f"sqlx::query_as::<_, {qs.model_name}>({escaped_sql}){binds_code}"
+                f".fetch_optional(&{db_var}).await{err_map}"
+            )
+        if qs.operation in {"get", "create", "update_or_create"}:
             return (
                 f"sqlx::query_as::<_, {qs.model_name}>({escaped_sql}){binds_code}"
                 f".fetch_one(&{db_var}).await{err_map}"
@@ -1683,31 +1809,109 @@ class RustCodeGenerator:
             return render_leaf(node.field, node.lookup, node.value)
 
         where_parts: list[str] = [render_q(q) for q in qs.q_filters]
+        known_lookups = {"exact", "gt", "gte", "lt", "lte", "icontains", "contains", "isnull"}
         for raw_key, val_expr in qs.filters:
-            known_lookups = {"exact", "gt", "gte", "lt", "lte", "icontains", "contains", "isnull"}
             if "__" in raw_key and raw_key.rsplit("__", 1)[1] in known_lookups:
                 col, lookup = raw_key.rsplit("__", 1)
             else:
                 col, lookup = raw_key, "exact"
             where_parts.append(render_leaf(col, lookup, val_expr))
+        for raw_key, val_expr in qs.excludes:
+            if "__" in raw_key and raw_key.rsplit("__", 1)[1] in known_lookups:
+                col, lookup = raw_key.rsplit("__", 1)
+            else:
+                col, lookup = raw_key, "exact"
+            where_parts.append(f"NOT ({render_leaf(col, lookup, val_expr)})")
 
         where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
-
         order_parts = [
             f"{f[1:]} DESC" if f.startswith("-") else f"{f} ASC" for f in qs.order_by
         ]
         order_sql = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
+        for_update_sql = " FOR UPDATE" if qs.select_for_update else ""
+        distinct_sql = "DISTINCT " if qs.distinct else ""
+        cols_sql = ", ".join(qs.selected_fields) if qs.selected_fields else "*"
+
+        if qs.operation == "create":
+            cols = ", ".join(c for c, _ in qs.update_fields)
+            placeholders: list[str] = []
+            for _, val_expr in qs.update_fields:
+                idx = param_idx[0]
+                param_idx[0] += 1
+                placeholders.append(f"${idx}")
+                binds.append(f".bind({self._emit_value_expr(val_expr)})")
+            vals = ", ".join(placeholders)
+            return f"INSERT INTO {table} ({cols}) VALUES ({vals}) RETURNING *", binds
+
+        if qs.operation == "update_or_create":
+            cols = ", ".join(c for c, _ in qs.update_fields)
+            placeholders = []
+            updates: list[str] = []
+            for col_name, val_expr in qs.update_fields:
+                idx = param_idx[0]
+                param_idx[0] += 1
+                placeholders.append(f"${idx}")
+                binds.append(f".bind({self._emit_value_expr(val_expr)})")
+                if col_name != "id":
+                    updates.append(f"{col_name} = EXCLUDED.{col_name}")
+            vals = ", ".join(placeholders)
+            upd_clause = ", ".join(updates) if updates else "id = EXCLUDED.id"
+            return (
+                f"INSERT INTO {table} ({cols}) VALUES ({vals}) "
+                f"ON CONFLICT (id) DO UPDATE SET {upd_clause} RETURNING *"
+            ), binds
+
+        if qs.operation == "update":
+            set_binds: list[str] = []
+            set_parts: list[str] = []
+            param_idx[0] = param_start
+            for col_name, val_expr in qs.update_fields:
+                idx = param_idx[0]
+                param_idx[0] += 1
+                set_parts.append(f"{col_name} = ${idx}")
+                set_binds.append(f".bind({self._emit_value_expr(val_expr)})")
+            binds.clear()
+            binds.extend(set_binds)
+            upd_where_parts: list[str] = [render_q(q) for q in qs.q_filters]
+            for raw_key, val_expr in qs.filters:
+                if "__" in raw_key and raw_key.rsplit("__", 1)[1] in known_lookups:
+                    col, lookup = raw_key.rsplit("__", 1)
+                else:
+                    col, lookup = raw_key, "exact"
+                upd_where_parts.append(render_leaf(col, lookup, val_expr))
+            upd_where_sql = f" WHERE {' AND '.join(upd_where_parts)}" if upd_where_parts else ""
+            return f"UPDATE {table} SET {', '.join(set_parts)}{upd_where_sql}", binds
+
+        if qs.operation == "delete":
+            return f"DELETE FROM {table}{where_sql}", binds
+
+        if qs.operation == "exists":
+            return f"SELECT EXISTS(SELECT 1 FROM {table}{where_sql})", binds
 
         if qs.operation == "count":
             return f"SELECT COUNT(*) FROM {table}{where_sql}", binds
 
+        if qs.operation == "aggregate" and qs.annotations:
+            ann = qs.annotations[0]
+            return f"SELECT {ann.func}({ann.field}) FROM {table}{where_sql}", binds
+
+        if qs.operation == "first":
+            return (
+                f"SELECT {distinct_sql}{cols_sql} FROM {table}"
+                f"{where_sql}{order_sql} LIMIT 1{for_update_sql}"
+            ), binds
+
         if qs.annotations:
             ann_cols = ", ".join(f"{a.func}({a.field}) AS {a.alias}" for a in qs.annotations)
             return (
-                f"SELECT *, {ann_cols} FROM {table}{where_sql} GROUP BY id{order_sql}",
+                f"SELECT {distinct_sql}{cols_sql}, {ann_cols} FROM {table}"
+                f"{where_sql} GROUP BY id{order_sql}{for_update_sql}",
                 binds,
             )
-        return f"SELECT * FROM {table}{where_sql}{order_sql}", binds
+        return (
+            f"SELECT {distinct_sql}{cols_sql} FROM {table}{where_sql}{order_sql}{for_update_sql}",
+            binds,
+        )
 
     @staticmethod
     def _lookup_sql_op(lookup: str) -> str:
@@ -1861,6 +2065,12 @@ class RustCodeGenerator:
         if call.callee == "sorted" and len(call.positional_args) == 1:
             arg = self._emit_value_expr(call.positional_args[0])
             return f"{{ let mut __s = {arg}; __s.sort(); __s }}"
+
+        if call.callee == "timezone.now" and not call.positional_args:
+            return "chrono::Utc::now()"
+
+        if call.callee in {"HttpResponse", "JsonResponse"} and call.positional_args:
+            return self._emit_value_expr(call.positional_args[0])
 
         if call.callee == "verify_jwt" and len(call.positional_args) == 2:
             tok = self._emit_value_expr(call.positional_args[0])
