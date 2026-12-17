@@ -63,6 +63,7 @@ class RustCodeGenerator:
         """Initialize generator with module metadata and model lookup table."""
         self._module = module
         self._models: dict[str, ModelIR] = {model.name: model for model in module.models}
+        self._functions: dict[str, FunctionIR] = {func.name: func for func in module.functions}
         self._var_types: dict[str, PyType] = {}
 
     def generate_main_rs(self) -> str:
@@ -98,6 +99,8 @@ class RustCodeGenerator:
                 "    Json, Router,\n"
                 "};"
             )
+        if self._module.cors is not None:
+            lines.append("use tower_http::cors::{Any, CorsLayer};")
         if self._module.models or self._module.routes:
             lines.append("use serde::{Deserialize, Serialize};")
         lines.append("use std::collections::HashMap;")
@@ -164,10 +167,56 @@ class RustCodeGenerator:
         if default_fns:
             parts.extend(default_fns)
 
+        if model.is_settings:
+            parts.append(self._emit_settings_from_env(model))
+
         if self._module.routes:
             parts.append(self._emit_model_validation(model))
 
         return "\n\n".join(parts)
+
+    def _emit_settings_from_env(self, model: ModelIR) -> str:
+        """Emit Rust from_env() loader for Pydantic BaseSettings models."""
+        field_inits: list[str] = []
+        for field in model.fields:
+            env_key = _escape_rust_string(field.name.upper())
+            default_code = (
+                self._emit_typed_expr(field.default, field.py_type)
+                if field.default is not None
+                else "Default::default()"
+            )
+            loader = self._emit_env_field_loader(env_key, field.py_type, default_code)
+            field_inits.append(f"            {field.name}: {loader},")
+
+        fields_block = "\n".join(field_inits)
+        return (
+            f"impl {model.name} {{\n"
+            f"    pub fn from_env() -> Self {{\n"
+            f"        Self {{\n"
+            f"{fields_block}\n"
+            f"        }}\n"
+            f"    }}\n"
+            f"}}"
+        )
+
+    @staticmethod
+    def _emit_env_field_loader(env_key: str, py_type: PyType, default_code: str) -> str:
+        """Emit std::env::var expression parsed into the target Rust primitive type."""
+        if isinstance(py_type, OptionalType):
+            if isinstance(py_type.inner, PrimitiveType) and py_type.inner.kind == PrimitiveKind.STR:
+                return f"std::env::var({env_key}).ok().or_else(|| {default_code})"
+            return (
+                f"std::env::var({env_key}).ok()"
+                f".and_then(|v| v.parse().ok())"
+                f".or_else(|| {default_code})"
+            )
+        if isinstance(py_type, PrimitiveType) and py_type.kind == PrimitiveKind.STR:
+            return f"std::env::var({env_key}).unwrap_or_else(|_| {default_code})"
+        return (
+            f"std::env::var({env_key}).ok()"
+            f".and_then(|v| v.parse().ok())"
+            f".unwrap_or_else(|| {default_code})"
+        )
 
     def _emit_model_validation(self, model: ModelIR) -> str:
         """Emit Rust runtime validation mirroring Pydantic Field constraints."""
@@ -297,9 +346,12 @@ class RustCodeGenerator:
         path_params: list[ParamIR] = []
         body_param: ParamIR | None = None
         query_params: list[ParamIR] = []
+        depends_params: list[ParamIR] = []
 
         for param in handler.params:
-            if param.name in path_param_set:
+            if param.depends_on is not None:
+                depends_params.append(param)
+            elif param.name in path_param_set:
                 path_params.append(param)
             elif isinstance(param.py_type, ModelRefType):
                 body_param = param
@@ -334,6 +386,14 @@ class RustCodeGenerator:
                 f"Json({body_param.name}): Json<{body_param.py_type.to_rust()}>"
             )
             prelude_lines.append(f"    {body_param.name}.validate()?;")
+
+        for dep in depends_params:
+            assert dep.depends_on is not None
+            provider = self._functions.get(dep.depends_on)
+            await_suffix = ".await" if provider is not None and provider.is_async else ""
+            prelude_lines.append(
+                f"    let {dep.name}: {dep.py_type.to_rust()} = {dep.depends_on}(){await_suffix};"
+            )
 
         return_sig = self._route_return_signature(route)
         previous_scope = self._var_types
@@ -608,7 +668,10 @@ class RustCodeGenerator:
             return f"({self._emit_expr(call.positional_args[0])}.len() as i64)"
 
         if call.callee in self._models:
-            return self._emit_model_constructor(self._models[call.callee], call)
+            model = self._models[call.callee]
+            if model.is_settings and not call.positional_args and not call.keyword_args:
+                return f"{model.name}::from_env()"
+            return self._emit_model_constructor(model, call)
 
         args = [self._emit_value_expr(arg) for arg in call.positional_args]
         args.extend(self._emit_value_expr(val) for _, val in call.keyword_args)
@@ -649,11 +712,21 @@ class RustCodeGenerator:
             )
 
         routes_block = "\n".join(route_registrations)
+        cors_layer = ""
+        if self._module.cors is not None:
+            cors_layer = (
+                "\n        .layer(\n"
+                "            CorsLayer::new()\n"
+                "                .allow_origin(Any)\n"
+                "                .allow_methods(Any)\n"
+                "                .allow_headers(Any),\n"
+                "        )"
+            )
         return (
             "#[tokio::main]\n"
             "async fn main() {\n"
             "    let app = Router::new()\n"
-            f"{routes_block};\n\n"
+            f"{routes_block}{cors_layer};\n\n"
             "    let port = std::env::var(\"PORT\").unwrap_or_else(|_| \"8000\".to_string());\n"
             "    let addr = format!(\"0.0.0.0:{}\", port);\n"
             "    let listener = tokio::net::TcpListener::bind(&addr)\n"

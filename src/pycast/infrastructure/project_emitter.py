@@ -24,6 +24,7 @@ class RustProjectEmitter:
         app_name: str,
         main_rs: str,
         has_routes: bool,
+        has_cors: bool = False,
         include_docker: bool = True,
     ) -> list[Path]:
         """Emit all generated Rust project artifacts and return written paths."""
@@ -36,7 +37,7 @@ class RustProjectEmitter:
             self._safe_write(
                 resolved_root,
                 Path("Cargo.toml"),
-                self._cargo_toml(crate_name, has_routes),
+                self._cargo_toml(crate_name, has_routes, has_cors),
             )
         )
         written.append(
@@ -78,8 +79,8 @@ class RustProjectEmitter:
         return target
 
     @staticmethod
-    def _cargo_toml(crate_name: str, has_routes: bool) -> str:
-        """Build Cargo.toml with Axum, Tokio, and Serde dependencies."""
+    def _cargo_toml(crate_name: str, has_routes: bool, has_cors: bool = False) -> str:
+        """Build Cargo.toml with Axum, Tokio, Serde, and optional tower-http dependencies."""
         deps = [
             'serde = { version = "1", features = ["derive"] }',
             'serde_json = "1"',
@@ -87,6 +88,8 @@ class RustProjectEmitter:
         if has_routes:
             deps.insert(0, 'axum = "0.7"')
             deps.insert(1, 'tokio = { version = "1", features = ["full"] }')
+        if has_cors:
+            deps.append('tower-http = { version = "0.5", features = ["cors"] }')
         deps_block = "\n".join(deps)
         return (
             "[package]\n"
