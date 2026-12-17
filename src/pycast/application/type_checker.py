@@ -262,6 +262,10 @@ class ExpressionTypeChecker:
             return ListType(element=elt_type) if elt_type is not None else None
 
         if isinstance(expr, CallExpr):
+            if expr.callee == "Response" and expr.positional_args:
+                return self._infer_expr(
+                    expr.positional_args[0], scope, models, enums, functions, location
+                )
             if expr.callee == "len":
                 return PrimitiveType(PrimitiveKind.INT)
             if expr.callee in {"sum", "min", "max"} and expr.positional_args:
