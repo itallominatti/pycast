@@ -89,8 +89,8 @@ def test_rejects_untyped_or_dynamic_type_annotations(source: str, expected_error
             "Dynamic builtin 'getattr\\(\\)' is forbidden",
         ),
         (
-            "import pandas\ndef f() -> int:\n    return 1\n",
-            "Unsupported import 'pandas'",
+            "import obscure_unmapped_lib\ndef f() -> int:\n    return 1\n",
+            "Unsupported import 'obscure_unmapped_lib'",
         ),
         (
             "def f(*args: int) -> int:\n    return 1\n",
