@@ -100,6 +100,33 @@ def _measure_target(
         subprocess.run(["docker", "rm", "-f", cid], check=False, capture_output=True)
 
 
+def _prepare_python_context(
+    source_dir: Path,
+    target_dir: Path,
+    ca_cert: Path | None,
+) -> Path:
+    """Copy Python benchmark directory and inject corporate CA cert if provided."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    app_src = (source_dir / "app.py").read_text(encoding="utf-8")
+    (target_dir / "app.py").write_text(app_src, encoding="utf-8")
+    dockerfile = (source_dir / "Dockerfile").read_text(encoding="utf-8")
+    if ca_cert is not None:
+        (target_dir / "custom-ca.crt").write_text(
+            ca_cert.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        ca_block = (
+            "COPY custom-ca.crt /usr/local/share/ca-certificates/custom-ca.crt\n"
+            "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates "
+            "&& update-ca-certificates && rm -rf /var/lib/apt/lists/*\n"
+            'ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"\n'
+            'ENV PIP_CERT="/etc/ssl/certs/ca-certificates.crt"\n'
+        )
+        dockerfile = dockerfile.replace("WORKDIR /app\n", f"WORKDIR /app\n{ca_block}", 1)
+    (target_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
+    return target_dir
+
+
 def main() -> None:
     """Compile PyCast benchmark target and print Markdown comparison table."""
     parser = argparse.ArgumentParser(description="Benchmark FastAPI vs DRF vs PyCast.")
@@ -109,7 +136,8 @@ def main() -> None:
     args = parser.parse_args()
 
     bench_root = Path(__file__).resolve().parent
-    pycast_out = bench_root.parent / "dist" / "bench_pycast"
+    dist_root = bench_root.parent / "dist"
+    pycast_out = dist_root / "bench_pycast"
     PyCastCompiler().build_file(
         source_path=bench_root / "fastapi_app" / "app.py",
         output_dir=pycast_out,
@@ -117,11 +145,17 @@ def main() -> None:
         ca_cert_path=args.ca_cert,
         distroless=True,
     )
+    fastapi_dir = _prepare_python_context(
+        bench_root / "fastapi_app", dist_root / "bench_fastapi", args.ca_cert
+    )
+    drf_dir = _prepare_python_context(
+        bench_root / "drf_app", dist_root / "bench_drf", args.ca_cert
+    )
 
     targets = [
         ("PyCast + Axum (distroless)", "pycast-bench-rust", pycast_out, 18101),
-        ("FastAPI + Uvicorn", "pycast-bench-fastapi", bench_root / "fastapi_app", 18102),
-        ("Django DRF + Gunicorn", "pycast-bench-drf", bench_root / "drf_app", 18103),
+        ("FastAPI + Uvicorn", "pycast-bench-fastapi", fastapi_dir, 18102),
+        ("Django DRF + Gunicorn", "pycast-bench-drf", drf_dir, 18103),
     ]
 
     results = [
