@@ -706,8 +706,19 @@ class RustCodeGenerator:
             types = ", ".join(param.py_type.to_rust() for param in ordered_path_params)
             extractors.append(f"Path(({names})): Path<({types})>")
 
-        if header_params or cookie_params or needs_dep_headers:
+        if header_params or cookie_params or needs_dep_headers or route.requires_auth:
             extractors.append("headers: HeaderMap")
+            if route.requires_auth:
+                prelude_lines.append(
+                    '    let __auth_raw = headers.get("authorization")'
+                    ".and_then(|v| v.to_str().ok())\n"
+                    '        .and_then(|s| s.strip_prefix("Bearer "))\n'
+                    '        .ok_or_else(|| AppError::new(StatusCode::UNAUTHORIZED, '
+                    '"Authentication credentials were not provided."))?;\n'
+                    '    let __jwt_secret = std::env::var("JWT_SECRET")'
+                    '.unwrap_or_else(|_| "dev-secret".to_string());\n'
+                    "    let _ = pycast_verify_jwt(__auth_raw.to_string(), __jwt_secret)?;"
+                )
             for param in header_params:
                 prelude_lines.append(self._emit_header_extract(param))
             for param in cookie_params:
@@ -1531,13 +1542,19 @@ class RustCodeGenerator:
             )
             state_layer = "\n        .with_state(pycast_state)"
 
-        route_registrations: list[str] = []
+        grouped_routes: dict[str, list[RouteIR]] = {}
         for route in self._module.routes:
-            axum_path = _escape_rust_string(_axum_route_path(route.path))
-            method_fn = route.method.value
-            route_registrations.append(
-                f"        .route({axum_path}, {method_fn}({route.handler.name}))"
-            )
+            axum_path = _axum_route_path(route.path)
+            grouped_routes.setdefault(axum_path, []).append(route)
+
+        route_registrations: list[str] = []
+        for axum_path, path_routes in grouped_routes.items():
+            escaped_path = _escape_rust_string(axum_path)
+            first = path_routes[0]
+            chain = f"{first.method.value}({first.handler.name})"
+            for extra in path_routes[1:]:
+                chain += f".{extra.method.value}({extra.handler.name})"
+            route_registrations.append(f"        .route({escaped_path}, {chain})")
 
         routes_block = "\n".join(route_registrations)
         cors_layer = self._emit_cors_layer(self._module.cors) if self._module.cors else ""
