@@ -1,6 +1,7 @@
 """Strict Python AST parser producing PyCast Intermediate Representation."""
 
 import ast
+from pathlib import Path
 
 from pycast.domain.errors import SourceLocation, TypeCheckError, UnsupportedSyntaxError
 from pycast.domain.ir import (
@@ -9,6 +10,7 @@ from pycast.domain.ir import (
     AugAssignStmt,
     BinaryExpr,
     CallExpr,
+    CorsConfig,
     ExprIR,
     ExprStmt,
     FieldConstraints,
@@ -43,7 +45,9 @@ from pycast.domain.types import (
     PyType,
 )
 
-ALLOWED_IMPORT_MODULES = frozenset({"typing", "pydantic", "fastapi", "__future__"})
+ALLOWED_IMPORT_MODULES = frozenset(
+    {"typing", "pydantic", "pydantic_settings", "fastapi", "__future__"}
+)
 
 FORBIDDEN_DYNAMIC_CALLS = frozenset(
     {
@@ -100,10 +104,13 @@ UNARY_OP_MAP: dict[type[ast.unaryop], str] = {
 class StrictPythonParser:
     """Parses strictly typed Python source code into a PyCast ModuleIR."""
 
-    def __init__(self, file_path: str) -> None:
-        """Initialize parser bound to a source file path for diagnostics."""
+    def __init__(self, file_path: str, base_dir: Path | None = None) -> None:
+        """Initialize parser bound to a source file path and optional project root."""
         self._file_path = file_path
+        self._base_dir = base_dir.resolve() if base_dir is not None else None
         self._app_var: str | None = None
+        self._local_imports: list[str] = []
+        self._cors: CorsConfig | None = None
 
     def parse(self, source: str, module_name: str) -> ModuleIR:
         """Parse Python source text into a validated ModuleIR."""
@@ -130,6 +137,8 @@ class StrictPythonParser:
             if isinstance(node, ast.Assign):
                 self._parse_top_level_assign(node)
                 continue
+            if isinstance(node, ast.Expr) and self._try_parse_middleware(node.value):
+                continue
             if isinstance(node, ast.ClassDef):
                 models.append(self._parse_model(node))
                 continue
@@ -151,6 +160,8 @@ class StrictPythonParser:
             models=tuple(models),
             functions=tuple(functions),
             routes=tuple(routes),
+            local_imports=tuple(self._local_imports),
+            cors=self._cors,
         )
 
     def _loc(self, node: ast.AST) -> SourceLocation:
@@ -171,25 +182,112 @@ class StrictPythonParser:
         )
 
     def _validate_import(self, node: ast.Import | ast.ImportFrom) -> None:
-        """Ensure only PyCast-supported modules are imported."""
+        """Ensure only PyCast-supported or local project modules are imported."""
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
-                if root not in ALLOWED_IMPORT_MODULES:
-                    raise UnsupportedSyntaxError(
-                        f"Unsupported import '{alias.name}'. "
-                        "PyCast currently supports only typing, pydantic, and fastapi.",
-                        self._loc(node),
-                    )
+                if root in ALLOWED_IMPORT_MODULES:
+                    continue
+                if self._has_local_module(alias.name):
+                    self._local_imports.append(alias.name)
+                    continue
+                raise UnsupportedSyntaxError(
+                    f"Unsupported import '{alias.name}'. "
+                    "PyCast currently supports typing, pydantic, pydantic_settings, "
+                    "fastapi, and local project modules.",
+                    self._loc(node),
+                )
             return
 
-        module = (node.module or "").split(".")[0]
-        if module not in ALLOWED_IMPORT_MODULES:
+        full_module = node.module or ""
+        root = full_module.split(".")[0]
+        if root in ALLOWED_IMPORT_MODULES:
+            return
+        if full_module and self._has_local_module(full_module):
+            self._local_imports.append(full_module)
+            return
+        raise UnsupportedSyntaxError(
+            f"Unsupported import from '{node.module}'. "
+            "PyCast currently supports typing, pydantic, pydantic_settings, "
+            "fastapi, and local project modules.",
+            self._loc(node),
+        )
+
+    def _has_local_module(self, dotted_name: str) -> bool:
+        """Return True when a dotted module name resolves to a local .py file inside base_dir."""
+        if self._base_dir is None or not dotted_name:
+            return False
+        parts = dotted_name.split(".")
+        candidate = (self._base_dir.joinpath(*parts)).with_suffix(".py").resolve()
+        try:
+            candidate.relative_to(self._base_dir)
+        except ValueError:
+            return False
+        return candidate.is_file()
+
+    def _try_parse_middleware(self, expr: ast.expr) -> bool:
+        """Recognize app.add_middleware(CORSMiddleware, ...) calls."""
+        if (
+            not isinstance(expr, ast.Call)
+            or not isinstance(expr.func, ast.Attribute)
+            or not isinstance(expr.func.value, ast.Name)
+            or expr.func.value.id != self._app_var
+            or expr.func.attr != "add_middleware"
+        ):
+            return False
+
+        if (
+            not expr.args
+            or not isinstance(expr.args[0], ast.Name)
+            or expr.args[0].id != "CORSMiddleware"
+        ):
             raise UnsupportedSyntaxError(
-                f"Unsupported import from '{node.module}'. "
-                "PyCast currently supports only typing, pydantic, and fastapi.",
+                "Only 'CORSMiddleware' is supported in app.add_middleware(...).",
+                self._loc(expr),
+            )
+
+        allow_origins: tuple[str, ...] = ("*",)
+        allow_methods: tuple[str, ...] = ("*",)
+        allow_headers: tuple[str, ...] = ("*",)
+
+        for kw in expr.keywords:
+            if kw.arg == "allow_origins":
+                allow_origins = self._extract_string_list(kw.value)
+            elif kw.arg == "allow_methods":
+                allow_methods = self._extract_string_list(kw.value)
+            elif kw.arg == "allow_headers":
+                allow_headers = self._extract_string_list(kw.value)
+            elif kw.arg == "allow_credentials":
+                continue
+            else:
+                raise UnsupportedSyntaxError(
+                    f"Unsupported CORSMiddleware option '{kw.arg}'.",
+                    self._loc(kw),
+                )
+
+        self._cors = CorsConfig(
+            allow_origins=allow_origins,
+            allow_methods=allow_methods,
+            allow_headers=allow_headers,
+        )
+        return True
+
+    def _extract_string_list(self, node: ast.expr) -> tuple[str, ...]:
+        """Extract a list of string literals from a middleware keyword argument."""
+        if not isinstance(node, ast.List):
+            raise TypeCheckError(
+                "Middleware option must be a list of string literals.",
                 self._loc(node),
             )
+        values: list[str] = []
+        for element in node.elts:
+            if not isinstance(element, ast.Constant) or not isinstance(element.value, str):
+                raise TypeCheckError(
+                    "Middleware list items must be string literals.",
+                    self._loc(element),
+                )
+            values.append(element.value)
+        return tuple(values)
 
     def _parse_top_level_assign(self, node: ast.Assign) -> None:
         """Recognize FastAPI application instantiation at module scope."""
@@ -210,11 +308,12 @@ class StrictPythonParser:
         )
 
     def _parse_model(self, node: ast.ClassDef) -> ModelIR:
-        """Parse a Pydantic BaseModel class into a ModelIR."""
+        """Parse a Pydantic BaseModel or BaseSettings class into a ModelIR."""
         base_names = [base.id for base in node.bases if isinstance(base, ast.Name)]
-        if "BaseModel" not in base_names:
+        is_settings = "BaseSettings" in base_names
+        if "BaseModel" not in base_names and not is_settings:
             raise TypeCheckError(
-                f"Class '{node.name}' must inherit from Pydantic 'BaseModel'.",
+                f"Class '{node.name}' must inherit from Pydantic 'BaseModel' or 'BaseSettings'.",
                 self._loc(node),
             )
 
@@ -236,7 +335,12 @@ class StrictPythonParser:
                 self._loc(stmt),
             )
 
-        return ModelIR(name=node.name, fields=tuple(fields), location=self._loc(node))
+        return ModelIR(
+            name=node.name,
+            fields=tuple(fields),
+            is_settings=is_settings,
+            location=self._loc(node),
+        )
 
     def _parse_model_field(self, node: ast.AnnAssign) -> FieldIR:
         """Parse an annotated field inside a Pydantic BaseModel."""
@@ -452,17 +556,37 @@ class StrictPythonParser:
                 )
             py_type = self._parse_type(arg.annotation)
             default_expr: ExprIR | None = None
+            depends_on: str | None = None
             if index >= default_offset:
-                default_expr = self._parse_expr(defaults[index - default_offset])
+                default_node = defaults[index - default_offset]
+                depends_on = self._try_extract_depends(default_node)
+                if depends_on is None:
+                    default_expr = self._parse_expr(default_node)
             params.append(
                 ParamIR(
                     name=arg.arg,
                     py_type=py_type,
                     default=default_expr,
+                    depends_on=depends_on,
                     location=self._loc(arg),
                 )
             )
         return params
+
+    def _try_extract_depends(self, node: ast.expr) -> str | None:
+        """Extract provider function name from FastAPI Depends(provider)."""
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "Depends"
+        ):
+            if len(node.args) != 1 or not isinstance(node.args[0], ast.Name):
+                raise TypeCheckError(
+                    "Depends(...) requires a single function name argument.",
+                    self._loc(node),
+                )
+            return node.args[0].id
+        return None
 
     def _parse_block(self, stmts: list[ast.stmt], declared_vars: set[str]) -> list[StatementIR]:
         """Parse a sequence of statements tracking declared local variables."""

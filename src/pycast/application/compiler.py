@@ -5,7 +5,7 @@ from pathlib import Path
 
 from pycast.application.parser import StrictPythonParser
 from pycast.application.validator import ModuleValidator
-from pycast.domain.ir import ModuleIR
+from pycast.domain.ir import FunctionIR, ModelIR, ModuleIR
 from pycast.infrastructure.project_emitter import RustProjectEmitter
 from pycast.infrastructure.rust_codegen import RustCodeGenerator
 
@@ -40,10 +40,49 @@ class PyCastCompiler:
         return module
 
     def check_file(self, source_path: Path) -> ModuleIR:
-        """Read, parse, and strictly type-check a Python source file."""
+        """Read, parse (including local module imports), and validate a Python project."""
         resolved = source_path.resolve()
-        source = resolved.read_text(encoding="utf-8")
-        return self.check_source(source, file_path=str(resolved), module_name=resolved.stem)
+        base_dir = resolved.parent
+        visited: set[Path] = set()
+        merged = self._load_module_graph(resolved, base_dir, visited)
+        self._validator.validate(merged)
+        return merged
+
+    def _load_module_graph(
+        self,
+        entry_path: Path,
+        base_dir: Path,
+        visited: set[Path],
+    ) -> ModuleIR:
+        """Recursively parse entry module and its local Python dependencies."""
+        visited.add(entry_path)
+        source = entry_path.read_text(encoding="utf-8")
+        parser = StrictPythonParser(file_path=str(entry_path), base_dir=base_dir)
+        entry_module = parser.parse(source, module_name=entry_path.stem)
+
+        collected_models: list[ModelIR] = []
+        collected_functions: list[FunctionIR] = []
+
+        for dotted_name in entry_module.local_imports:
+            dep_path = (base_dir.joinpath(*dotted_name.split("."))).with_suffix(".py").resolve()
+            if dep_path in visited:
+                continue
+            dep_module = self._load_module_graph(dep_path, base_dir, visited)
+            collected_models.extend(dep_module.models)
+            collected_functions.extend(dep_module.functions)
+
+        collected_models.extend(entry_module.models)
+        collected_functions.extend(entry_module.functions)
+
+        return ModuleIR(
+            name=entry_module.name,
+            app_var=entry_module.app_var,
+            models=tuple(collected_models),
+            functions=tuple(collected_functions),
+            routes=entry_module.routes,
+            local_imports=entry_module.local_imports,
+            cors=entry_module.cors,
+        )
 
     def build_file(
         self,
@@ -62,6 +101,7 @@ class PyCastCompiler:
             app_name=crate_name,
             main_rs=main_rs,
             has_routes=bool(module.routes),
+            has_cors=module.cors is not None,
             include_docker=include_docker,
         )
         return BuildResult(module=module, written_files=tuple(written), main_rs=main_rs)

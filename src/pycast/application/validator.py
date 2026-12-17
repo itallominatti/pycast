@@ -3,7 +3,7 @@
 import re
 
 from pycast.domain.errors import SourceLocation, ValidationError
-from pycast.domain.ir import HttpMethod, ModelIR, ModuleIR, RouteIR
+from pycast.domain.ir import FunctionIR, HttpMethod, ModelIR, ModuleIR, RouteIR
 from pycast.domain.types import (
     DictType,
     ListType,
@@ -66,8 +66,8 @@ class ModuleValidator:
     def validate(self, module: ModuleIR) -> None:
         """Validate models, functions, routes, and type references."""
         model_names = self._validate_models(module.models)
-        self._validate_functions(module, model_names)
-        self._validate_routes(module.routes, model_names)
+        functions_by_name = self._validate_functions(module, model_names)
+        self._validate_routes(module.routes, model_names, functions_by_name)
 
     def _validate_models(self, models: tuple[ModelIR, ...]) -> set[str]:
         """Ensure model names are unique, valid, and all field types resolve."""
@@ -92,21 +92,31 @@ class ModuleValidator:
 
         return seen
 
-    def _validate_functions(self, module: ModuleIR, model_names: set[str]) -> None:
+    def _validate_functions(
+        self,
+        module: ModuleIR,
+        model_names: set[str],
+    ) -> dict[str, FunctionIR]:
         """Validate standalone functions for naming and type references."""
-        seen: set[str] = set()
+        functions_by_name: dict[str, FunctionIR] = {}
         for func in module.functions:
-            if func.name in seen:
+            if func.name in functions_by_name:
                 raise ValidationError(f"Duplicate function '{func.name}'.", func.location)
             self._check_rust_identifier(func.name, func.location)
-            seen.add(func.name)
+            functions_by_name[func.name] = func
             for param in func.params:
                 self._check_rust_identifier(param.name, param.location)
                 self._validate_type_ref(param.py_type, model_names, param.location)
             self._validate_type_ref(func.return_type, model_names, func.location)
+        return functions_by_name
 
-    def _validate_routes(self, routes: tuple[RouteIR, ...], model_names: set[str]) -> None:
-        """Validate FastAPI routes, path parameters, and request body rules."""
+    def _validate_routes(
+        self,
+        routes: tuple[RouteIR, ...],
+        model_names: set[str],
+        functions_by_name: dict[str, FunctionIR],
+    ) -> None:
+        """Validate FastAPI routes, path parameters, dependencies, and request body rules."""
         seen_handlers: set[str] = set()
         for route in routes:
             handler = route.handler
@@ -140,6 +150,21 @@ class ModuleValidator:
             for param in handler.params:
                 self._check_rust_identifier(param.name, param.location)
                 self._validate_type_ref(param.py_type, model_names, param.location)
+                if param.depends_on is not None:
+                    provider = functions_by_name.get(param.depends_on)
+                    if provider is None:
+                        raise ValidationError(
+                            f"Dependency provider '{param.depends_on}' in route '{handler.name}' "
+                            "is not a defined function.",
+                            param.location,
+                        )
+                    if provider.return_type != param.py_type:
+                        raise ValidationError(
+                            f"Dependency '{param.name}' expects '{param.py_type.to_rust()}' "
+                            f"but '{provider.name}' returns '{provider.return_type.to_rust()}'.",
+                            param.location,
+                        )
+                    continue
                 if isinstance(param.py_type, ModelRefType):
                     body_params.append(param)
 

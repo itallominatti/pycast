@@ -213,10 +213,11 @@ class FieldIR:
 
 @dataclass(frozen=True)
 class ModelIR:
-    """Pydantic BaseModel definition mapped to a Rust struct."""
+    """Pydantic BaseModel or BaseSettings definition mapped to a Rust struct."""
 
     name: str
     fields: tuple[FieldIR, ...]
+    is_settings: bool = False
     location: SourceLocation | None = None
 
 
@@ -227,6 +228,7 @@ class ParamIR:
     name: str
     py_type: PyType
     default: ExprIR | None = None
+    depends_on: str | None = None
     location: SourceLocation | None = None
 
 
@@ -254,6 +256,15 @@ class RouteIR:
 
 
 @dataclass(frozen=True)
+class CorsConfig:
+    """FastAPI CORSMiddleware configuration mapped to tower-http CorsLayer."""
+
+    allow_origins: tuple[str, ...] = ("*",)
+    allow_methods: tuple[str, ...] = ("*",)
+    allow_headers: tuple[str, ...] = ("*",)
+
+
+@dataclass(frozen=True)
 class ModuleIR:
     """Top-level compiled Python module IR."""
 
@@ -262,3 +273,5 @@ class ModuleIR:
     models: tuple[ModelIR, ...]
     functions: tuple[FunctionIR, ...]
     routes: tuple[RouteIR, ...]
+    local_imports: tuple[str, ...] = ()
+    cors: CorsConfig | None = None
