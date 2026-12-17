@@ -36,6 +36,10 @@ from pycast.domain.ir import (
     MethodCallExpr,
     ModelIR,
     ModuleIR,
+    OrmAnnotationIR,
+    OrmColumnRefExpr,
+    OrmFilterExpr,
+    OrmSubqueryExpr,
     ParamIR,
     PermissionIR,
     RaiseHttpExceptionStmt,
@@ -2491,6 +2495,26 @@ class StrictPythonParser:
                     f"Dynamic builtin '{callee}()' is forbidden in PyCast.",
                     self._loc(node),
                 )
+            if (
+                callee == "F"
+                and len(positional) == 1
+                and isinstance(positional[0], LiteralExpr)
+                and isinstance(positional[0].value, str)
+            ):
+                return OrmColumnRefExpr(column=positional[0].value, is_outer_ref=False)
+            if (
+                callee == "OuterRef"
+                and len(positional) == 1
+                and isinstance(positional[0], LiteralExpr)
+                and isinstance(positional[0].value, str)
+            ):
+                return OrmColumnRefExpr(column=positional[0].value, is_outer_ref=True)
+            if (
+                callee == "Subquery"
+                and len(positional) == 1
+                and isinstance(positional[0], DjangoQuerySetExpr)
+            ):
+                return OrmSubqueryExpr(queryset=positional[0])
             if callee == "verify_jwt":
                 self._uses_jwt = True
             return CallExpr(
@@ -2546,6 +2570,8 @@ class StrictPythonParser:
         self._uses_database = True
         operation = "all"
         filters: list[tuple[str, ExprIR]] = []
+        q_filters: list[OrmFilterExpr] = []
+        annotations: list[OrmAnnotationIR] = []
         order_by: list[str] = []
         related: list[str] = []
 
@@ -2556,14 +2582,36 @@ class StrictPythonParser:
                 operation = "count"
             elif method == "get":
                 operation = "get"
+                for arg in args:
+                    q_filters.append(self._parse_q_expr(arg))
                 for kw in keywords:
                     if kw.arg is not None:
                         filters.append((kw.arg, self._parse_expr(kw.value)))
             elif method == "filter":
                 operation = "all"
+                for arg in args:
+                    q_filters.append(self._parse_q_expr(arg))
                 for kw in keywords:
                     if kw.arg is not None:
                         filters.append((kw.arg, self._parse_expr(kw.value)))
+            elif method == "annotate":
+                for kw in keywords:
+                    if (
+                        kw.arg is not None
+                        and isinstance(kw.value, ast.Call)
+                        and isinstance(kw.value.func, ast.Name)
+                        and kw.value.func.id in {"Count", "Sum", "Avg", "Min", "Max"}
+                        and kw.value.args
+                        and isinstance(kw.value.args[0], ast.Constant)
+                        and isinstance(kw.value.args[0].value, str)
+                    ):
+                        annotations.append(
+                            OrmAnnotationIR(
+                                alias=kw.arg,
+                                func=kw.value.func.id.upper(),
+                                field=kw.value.args[0].value,
+                            )
+                        )
             elif method == "order_by":
                 for arg in args:
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
@@ -2577,6 +2625,50 @@ class StrictPythonParser:
             model_name=model_name,
             operation=operation,
             filters=tuple(filters),
+            q_filters=tuple(q_filters),
+            annotations=tuple(annotations),
             order_by=tuple(order_by),
             related=tuple(related),
         )
+
+    def _parse_q_expr(self, node: ast.expr) -> OrmFilterExpr:
+        """Parse composable Django Q(...) expressions with &, |, and ~ operators."""
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+            return OrmFilterExpr(kind="not", children=(self._parse_q_expr(node.operand),))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitAnd):
+            return OrmFilterExpr(
+                kind="and",
+                children=(self._parse_q_expr(node.left), self._parse_q_expr(node.right)),
+            )
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return OrmFilterExpr(
+                kind="or",
+                children=(self._parse_q_expr(node.left), self._parse_q_expr(node.right)),
+            )
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Q":
+            leaves: list[OrmFilterExpr] = []
+            for kw in node.keywords:
+                if kw.arg is not None:
+                    field_name, lookup = self._split_django_lookup(kw.arg)
+                    leaves.append(
+                        OrmFilterExpr(
+                            kind="leaf",
+                            field=field_name,
+                            lookup=lookup,
+                            value=self._parse_expr(kw.value),
+                        )
+                    )
+            if len(leaves) == 1:
+                return leaves[0]
+            return OrmFilterExpr(kind="and", children=tuple(leaves))
+        raise UnsupportedSyntaxError("Expected a Django Q(...) filter expression.", self._loc(node))
+
+    @staticmethod
+    def _split_django_lookup(raw_key: str) -> tuple[str, str]:
+        """Split Django field__lookup syntax into (field, lookup)."""
+        known_lookups = {"exact", "gt", "gte", "lt", "lte", "icontains", "contains", "isnull"}
+        if "__" in raw_key:
+            col, suffix = raw_key.rsplit("__", 1)
+            if suffix in known_lookups:
+                return col, suffix
+        return raw_key, "exact"

@@ -266,6 +266,7 @@ class PyCastCompiler:
 
         main_rs = generator.generate_main_rs()
         submodule_files = generator.generate_submodules()
+        migrations_sql = generator.generate_migrations_sql()
         ca_cert_pem = ca_cert_path.read_text(encoding="utf-8") if ca_cert_path is not None else None
         lockfile_content = (
             lockfile_path.read_text(encoding="utf-8") if lockfile_path is not None else None
@@ -279,6 +280,7 @@ class PyCastCompiler:
             include_docker=include_docker,
             ca_cert_pem=ca_cert_pem,
             lockfile_content=lockfile_content,
+            migrations_sql=migrations_sql,
         )
         return BuildResult(
             module=module,

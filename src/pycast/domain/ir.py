@@ -133,12 +133,49 @@ class MethodCallExpr(ExprIR):
 
 
 @dataclass(frozen=True)
+class OrmFilterExpr:
+    """Composable Django ORM filter predicate supporting Q(), &, |, ~, and lookups."""
+
+    kind: str
+    field: str = ""
+    lookup: str = "exact"
+    value: ExprIR | None = None
+    children: tuple[OrmFilterExpr, ...] = ()
+
+
+@dataclass(frozen=True)
+class OrmColumnRefExpr(ExprIR):
+    """Django F('col') or OuterRef('col') SQL column reference."""
+
+    column: str
+    is_outer_ref: bool = False
+
+
+@dataclass(frozen=True)
+class OrmSubqueryExpr(ExprIR):
+    """Django Subquery(queryset) expression compiled to a correlated SQL subquery."""
+
+    queryset: DjangoQuerySetExpr
+
+
+@dataclass(frozen=True)
+class OrmAnnotationIR:
+    """Django annotate(alias=Count/Sum/Avg/Min/Max('field')) clause."""
+
+    alias: str
+    func: str
+    field: str
+
+
+@dataclass(frozen=True)
 class DjangoQuerySetExpr(ExprIR):
-    """Django ORM QuerySet expression (Model.objects.filter(...).order_by(...))."""
+    """Django ORM QuerySet expression supporting filter, Q, F, annotate, Subquery, order_by."""
 
     model_name: str
     operation: str
     filters: tuple[tuple[str, ExprIR], ...] = ()
+    q_filters: tuple[OrmFilterExpr, ...] = ()
+    annotations: tuple[OrmAnnotationIR, ...] = ()
     order_by: tuple[str, ...] = ()
     related: tuple[str, ...] = ()
 

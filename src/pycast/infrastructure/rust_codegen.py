@@ -31,6 +31,9 @@ from pycast.domain.ir import (
     MethodCallExpr,
     ModelIR,
     ModuleIR,
+    OrmColumnRefExpr,
+    OrmFilterExpr,
+    OrmSubqueryExpr,
     ParamIR,
     RaiseHttpExceptionStmt,
     ReturnStmt,
@@ -167,6 +170,58 @@ class RustCodeGenerator:
             has_multipart=self._module.uses_multipart or PrimitiveKind.UPLOAD_FILE in kinds,
             extra_deps=tuple(sorted(extra_deps.items())),
         )
+
+    def generate_migrations_sql(self) -> str | None:
+        """Generate SQL DDL migration script for all Django models.Model definitions."""
+        statements: list[str] = []
+        for model in self._module.models:
+            if model.db_table is None:
+                continue
+            col_defs: list[str] = []
+            for field in model.fields:
+                is_opt = isinstance(field.py_type, OptionalType)
+                inner = (
+                    field.py_type.inner
+                    if isinstance(field.py_type, OptionalType)
+                    else field.py_type
+                )
+                sql_ty = self._sql_column_type(inner)
+                pk = " PRIMARY KEY" if field.name == "id" else ""
+                nullability = "" if is_opt or pk else " NOT NULL"
+                col_defs.append(f"    {field.name} {sql_ty}{pk}{nullability}")
+            cols_sql = ",\n".join(col_defs)
+            statements.append(f"CREATE TABLE IF NOT EXISTS {model.db_table} (\n{cols_sql}\n);")
+        if not statements:
+            return None
+        return "\n\n".join(statements) + "\n"
+
+    def _sql_column_type(self, py_type: PyType) -> str:
+        """Map PyCast PyType to SQL column type for Postgres or SQLite."""
+        if isinstance(py_type, PrimitiveType):
+            if self._db_backend == "postgres":
+                pg_map = {
+                    PrimitiveKind.INT: "BIGINT",
+                    PrimitiveKind.FLOAT: "DOUBLE PRECISION",
+                    PrimitiveKind.STR: "TEXT",
+                    PrimitiveKind.EMAIL_STR: "TEXT",
+                    PrimitiveKind.BOOL: "BOOLEAN",
+                    PrimitiveKind.UUID: "UUID",
+                    PrimitiveKind.DATETIME: "TIMESTAMPTZ",
+                    PrimitiveKind.DECIMAL: "NUMERIC",
+                }
+                return pg_map.get(py_type.kind, "TEXT")
+            sqlite_map = {
+                PrimitiveKind.INT: "INTEGER",
+                PrimitiveKind.FLOAT: "REAL",
+                PrimitiveKind.STR: "TEXT",
+                PrimitiveKind.EMAIL_STR: "TEXT",
+                PrimitiveKind.BOOL: "INTEGER",
+                PrimitiveKind.UUID: "TEXT",
+                PrimitiveKind.DATETIME: "TEXT",
+                PrimitiveKind.DECIMAL: "TEXT",
+            }
+            return sqlite_map.get(py_type.kind, "TEXT")
+        return "TEXT"
 
     def generate_submodules(self) -> dict[str, str]:
         """Emit each imported local Python module as a dedicated Rust submodule file."""
@@ -1544,58 +1599,126 @@ class RustCodeGenerator:
         return "()"
 
     def _emit_django_queryset(self, qs: DjangoQuerySetExpr) -> str:
-        """Translate Django ORM QuerySet chains into parameterized SQLx queries."""
+        """Translate Django ORM QuerySet (Q, F, Subquery, OuterRef, annotate, lookups) to SQLx."""
+        sql_str, binds = self._build_django_sql(qs, outer_table=None, param_start=1)
+        binds_code = "".join(binds)
+        err_map = ".map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?"
+        db_var = next(
+            (
+                name
+                for name, ty in self._var_types.items()
+                if isinstance(ty, PrimitiveType) and ty.kind == PrimitiveKind.DATABASE
+            ),
+            "__pycast_db",
+        )
+        escaped_sql = _escape_rust_string(sql_str)
+        if qs.operation == "count":
+            return (
+                f"sqlx::query_scalar::<_, i64>({escaped_sql}){binds_code}"
+                f".fetch_one(&{db_var}).await{err_map}"
+            )
+        if qs.operation == "get":
+            return (
+                f"sqlx::query_as::<_, {qs.model_name}>({escaped_sql}){binds_code}"
+                f".fetch_one(&{db_var}).await{err_map}"
+            )
+        return (
+            f"sqlx::query_as::<_, {qs.model_name}>({escaped_sql}){binds_code}"
+            f".fetch_all(&{db_var}).await{err_map}"
+        )
+
+    def _build_django_sql(
+        self,
+        qs: DjangoQuerySetExpr,
+        outer_table: str | None,
+        param_start: int,
+    ) -> tuple[str, list[str]]:
+        """Compile a DjangoQuerySetExpr into a parameterized SQL string and .bind() list."""
         model = self._models.get(qs.model_name)
         table = (
             model.db_table
             if model is not None and model.db_table is not None
             else f"{qs.model_name.lower()}s"
         )
-        where_parts: list[str] = []
+        param_idx = [param_start]
         binds: list[str] = []
-        for idx, (col, val_expr) in enumerate(qs.filters, start=1):
-            where_parts.append(f"{col} = ${idx}")
-            binds.append(f".bind({self._emit_value_expr(val_expr)})")
+
+        def render_leaf(col: str, lookup: str, val_expr: ExprIR | None) -> str:
+            if lookup == "isnull" and isinstance(val_expr, LiteralExpr):
+                return f"{col} IS NULL" if val_expr.value else f"{col} IS NOT NULL"
+            if isinstance(val_expr, OrmColumnRefExpr):
+                rhs = (
+                    f"{outer_table}.{val_expr.column}"
+                    if (val_expr.is_outer_ref and outer_table)
+                    else val_expr.column
+                )
+                op = self._lookup_sql_op(lookup)
+                return f"{col} {op} {rhs}"
+            if isinstance(val_expr, OrmSubqueryExpr):
+                sub_sql, sub_binds = self._build_django_sql(
+                    val_expr.queryset, outer_table=table, param_start=param_idx[0]
+                )
+                param_idx[0] += len(sub_binds)
+                binds.extend(sub_binds)
+                op = self._lookup_sql_op(lookup)
+                return f"{col} {op} ({sub_sql} LIMIT 1)"
+            idx = param_idx[0]
+            param_idx[0] += 1
+            if val_expr is not None:
+                binds.append(f".bind({self._emit_value_expr(val_expr)})")
+            if lookup == "icontains":
+                return f"LOWER({col}) LIKE LOWER(${idx})"
+            if lookup == "contains":
+                return f"{col} LIKE ${idx}"
+            op = self._lookup_sql_op(lookup)
+            return f"{col} {op} ${idx}"
+
+        def render_q(node: OrmFilterExpr) -> str:
+            if node.kind == "not":
+                return f"(NOT {render_q(node.children[0])})"
+            if node.kind == "and":
+                return f"({' AND '.join(render_q(c) for c in node.children)})"
+            if node.kind == "or":
+                return f"({' OR '.join(render_q(c) for c in node.children)})"
+            return render_leaf(node.field, node.lookup, node.value)
+
+        where_parts: list[str] = [render_q(q) for q in qs.q_filters]
+        for raw_key, val_expr in qs.filters:
+            known_lookups = {"exact", "gt", "gte", "lt", "lte", "icontains", "contains", "isnull"}
+            if "__" in raw_key and raw_key.rsplit("__", 1)[1] in known_lookups:
+                col, lookup = raw_key.rsplit("__", 1)
+            else:
+                col, lookup = raw_key, "exact"
+            where_parts.append(render_leaf(col, lookup, val_expr))
+
         where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
 
-        order_parts: list[str] = []
-        for field in qs.order_by:
-            if field.startswith("-"):
-                order_parts.append(f"{field[1:]} DESC")
-            else:
-                order_parts.append(f"{field} ASC")
+        order_parts = [
+            f"{f[1:]} DESC" if f.startswith("-") else f"{f} ASC" for f in qs.order_by
+        ]
         order_sql = f" ORDER BY {', '.join(order_parts)}" if order_parts else ""
 
-        binds_code = "".join(binds)
-        err_map = ".map_err(|e| AppError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?"
-        db_var = (
-            next(
-                (
-                    name
-                    for name, ty in self._var_types.items()
-                    if isinstance(ty, PrimitiveType) and ty.kind == PrimitiveKind.DATABASE
-                ),
-                "__pycast_db",
-            )
-        )
-
         if qs.operation == "count":
-            sql = _escape_rust_string(f"SELECT COUNT(*) FROM {table}{where_sql}")
+            return f"SELECT COUNT(*) FROM {table}{where_sql}", binds
+
+        if qs.annotations:
+            ann_cols = ", ".join(f"{a.func}({a.field}) AS {a.alias}" for a in qs.annotations)
             return (
-                f"sqlx::query_scalar::<_, i64>({sql}){binds_code}"
-                f".fetch_one(&{db_var}).await{err_map}"
+                f"SELECT *, {ann_cols} FROM {table}{where_sql} GROUP BY id{order_sql}",
+                binds,
             )
-        if qs.operation == "get":
-            sql = _escape_rust_string(f"SELECT * FROM {table}{where_sql}")
-            return (
-                f"sqlx::query_as::<_, {qs.model_name}>({sql}){binds_code}"
-                f".fetch_one(&{db_var}).await{err_map}"
-            )
-        sql = _escape_rust_string(f"SELECT * FROM {table}{where_sql}{order_sql}")
-        return (
-            f"sqlx::query_as::<_, {qs.model_name}>({sql}){binds_code}"
-            f".fetch_all(&{db_var}).await{err_map}"
-        )
+        return f"SELECT * FROM {table}{where_sql}{order_sql}", binds
+
+    @staticmethod
+    def _lookup_sql_op(lookup: str) -> str:
+        """Map Django lookup name to SQL comparison operator."""
+        return {
+            "exact": "=",
+            "gt": ">",
+            "gte": ">=",
+            "lt": "<",
+            "lte": "<=",
+        }.get(lookup, "=")
 
     def _emit_method_call(self, call: MethodCallExpr) -> str:
         """Translate common Python str, list, dict, Database, and SharedState methods to Rust."""

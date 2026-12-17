@@ -47,6 +47,7 @@ class RustProjectEmitter:
         include_docker: bool = True,
         ca_cert_pem: str | None = None,
         lockfile_content: str | None = None,
+        migrations_sql: str | None = None,
     ) -> list[Path]:
         """Emit all generated Rust project artifacts and return written paths."""
         crate_name = sanitize_crate_name(app_name)
@@ -91,6 +92,14 @@ class RustProjectEmitter:
                         mod_code,
                     )
                 )
+        if migrations_sql is not None:
+            written.append(
+                self._safe_write(
+                    resolved_root,
+                    Path("migrations") / "0001_initial.sql",
+                    migrations_sql,
+                )
+            )
         if include_docker:
             has_custom_ca = ca_cert_pem is not None
             if ca_cert_pem is not None:
