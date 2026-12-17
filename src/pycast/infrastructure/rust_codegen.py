@@ -215,8 +215,14 @@ class RustCodeGenerator:
                 sections.append(helper)
 
         shared_state_type = self._find_shared_state_inner()
-        if self._module.uses_database or shared_state_type is not None:
+        if (
+            self._module.uses_database
+            or shared_state_type is not None
+            or self._module.uses_throttle
+        ):
             sections.append(self._emit_app_state(shared_state_type))
+        if self._module.uses_throttle:
+            sections.append(self._emit_throttle_helper())
 
         for enum in self._module.enums:
             if enum.source_module is None:
@@ -314,8 +320,37 @@ class RustCodeGenerator:
             "}"
         )
 
+    @staticmethod
+    def _emit_throttle_helper() -> str:
+        """Emit thread-safe fixed-window per-minute rate limiter returning HTTP 429."""
+        return (
+            "pub fn pycast_check_throttle(\n"
+            "    store: &std::sync::Arc<std::sync::Mutex<HashMap<String, (u64, u64)>>>,\n"
+            "    key: &str,\n"
+            "    limit_rpm: u64,\n"
+            ") -> Result<(), AppError> {\n"
+            "    let now_min = std::time::SystemTime::now()\n"
+            "        .duration_since(std::time::UNIX_EPOCH)\n"
+            "        .map(|d| d.as_secs() / 60)\n"
+            "        .unwrap_or(0);\n"
+            "    let mut map = store.lock().unwrap();\n"
+            "    let entry = map.entry(key.to_string()).or_insert((now_min, 0));\n"
+            "    if entry.0 != now_min {\n"
+            "        *entry = (now_min, 1);\n"
+            "        return Ok(());\n"
+            "    }\n"
+            "    if entry.1 >= limit_rpm {\n"
+            "        return Err(AppError::new(\n"
+            '            StatusCode::TOO_MANY_REQUESTS, "Request was throttled."\n'
+            "        ));\n"
+            "    }\n"
+            "    entry.1 += 1;\n"
+            "    Ok(())\n"
+            "}"
+        )
+
     def _emit_app_state(self, shared_state_inner: PyType | None) -> str:
-        """Emit Axum application state holding Database pool and/or SharedState."""
+        """Emit Axum application state holding Database pool, SharedState, and/or Throttle."""
         fields: list[str] = []
         if self._module.uses_database:
             fields.append(f"    pub db: {self._pool_rust_type()},")
@@ -323,6 +358,9 @@ class RustCodeGenerator:
             rust_inner = shared_state_inner.to_rust()
             state_ty = f"std::sync::Arc<tokio::sync::RwLock<{rust_inner}>>"
             fields.append(f"    pub shared_state: {state_ty},")
+        if self._module.uses_throttle:
+            throttle_ty = "std::sync::Arc<std::sync::Mutex<HashMap<String, (u64, u64)>>>"
+            fields.append(f"    pub throttle: {throttle_ty},")
         body = "\n".join(fields)
         return f"#[derive(Clone)]\npub struct PyCastAppState {{\n{body}\n}}"
 
@@ -385,6 +423,22 @@ class RustCodeGenerator:
 
         if model.is_settings:
             parts.append(self._emit_settings_from_env(model))
+
+        if model.computed_methods:
+            method_blocks = []
+            for computed in model.computed_methods:
+                fn = computed.func
+                previous_scope = self._var_types
+                self._var_types = {f.name: f.py_type for f in model.fields}
+                try:
+                    body = self._emit_statements(fn.body, indent=2, route_context=None)
+                finally:
+                    self._var_types = previous_scope
+                ret_ty = self._rust_type(fn.return_type)
+                method_blocks.append(
+                    f"    pub fn {fn.name}(&self) -> {ret_ty} {{\n{body}\n    }}"
+                )
+            parts.append(f"impl {model.name} {{\n" + "\n\n".join(method_blocks) + "\n}")
 
         if self._module.routes:
             parts.append(self._emit_model_validation(model))
@@ -687,10 +741,24 @@ class RustCodeGenerator:
         needs_dep_state = any(self._dep_needs_state(dep) for dep in depends_params)
         needs_dep_headers = any(self._dep_needs_headers(dep) for dep in depends_params)
 
-        if (self._module.uses_database or shared_state_inner is not None) and (
-            db_param is not None or state_param is not None or needs_dep_state
+        needs_state = (
+            self._module.uses_database
+            or shared_state_inner is not None
+            or self._module.uses_throttle
+        )
+        if needs_state and (
+            db_param is not None
+            or state_param is not None
+            or needs_dep_state
+            or route.throttle_rpm is not None
         ):
             extractors.append("State(pycast_state): State<PyCastAppState>")
+            if route.throttle_rpm is not None:
+                route_key = _escape_rust_string(handler.name)
+                prelude_lines.append(
+                    f"    pycast_check_throttle(&pycast_state.throttle, {route_key}, "
+                    f"{route.throttle_rpm})?;"
+                )
             if db_param is not None:
                 prelude_lines.append(f"    let {db_param.name} = pycast_state.db.clone();")
             if state_param is not None:
@@ -706,7 +774,14 @@ class RustCodeGenerator:
             types = ", ".join(param.py_type.to_rust() for param in ordered_path_params)
             extractors.append(f"Path(({names})): Path<({types})>")
 
-        if header_params or cookie_params or needs_dep_headers or route.requires_auth:
+        if (
+            header_params
+            or cookie_params
+            or needs_dep_headers
+            or route.requires_auth
+            or route.uses_request_user
+            or route.uses_request_meta
+        ):
             extractors.append("headers: HeaderMap")
             if route.requires_auth:
                 prelude_lines.append(
@@ -717,14 +792,37 @@ class RustCodeGenerator:
                     '"Authentication credentials were not provided."))?;\n'
                     '    let __jwt_secret = std::env::var("JWT_SECRET")'
                     '.unwrap_or_else(|_| "dev-secret".to_string());\n'
-                    "    let _ = pycast_verify_jwt(__auth_raw.to_string(), __jwt_secret)?;"
+                    "    let __req_user: String = "
+                    "pycast_verify_jwt(__auth_raw.to_string(), __jwt_secret)?;"
+                )
+            elif route.uses_request_user:
+                prelude_lines.append(
+                    '    let __jwt_secret = std::env::var("JWT_SECRET")'
+                    '.unwrap_or_else(|_| "dev-secret".to_string());\n'
+                    '    let __req_user: String = headers.get("authorization")'
+                    ".and_then(|v| v.to_str().ok())\n"
+                    '        .and_then(|s| s.strip_prefix("Bearer "))\n'
+                    "        .and_then(|t| "
+                    "pycast_verify_jwt(t.to_string(), __jwt_secret).ok())\n"
+                    '        .unwrap_or_else(|| "anonymous".to_string());'
+                )
+            if route.uses_request_meta:
+                prelude_lines.append(
+                    "    let __req_meta: HashMap<String, String> = headers.iter()\n"
+                    "        .filter_map(|(k, v)| v.to_str().ok().map(|s| (\n"
+                    '            format!("HTTP_{}", k.as_str().to_uppercase().replace("-", "_")),\n'
+                    "            s.to_string(),\n"
+                    "        )))\n"
+                    "        .collect();"
                 )
             for param in header_params:
                 prelude_lines.append(self._emit_header_extract(param))
             for param in cookie_params:
                 prelude_lines.append(self._emit_cookie_extract(param))
 
-        if query_params:
+        if route.uses_request_query_params:
+            extractors.append("Query(__req_query): Query<HashMap<String, String>>")
+        elif query_params:
             query_struct_name = f"{_to_pascal_case(handler.name)}Query"
             sections.append(self._emit_query_struct(query_struct_name, query_params))
             extractors.append(f"Query(query): Query<{query_struct_name}>")
@@ -1515,7 +1613,11 @@ class RustCodeGenerator:
 
         state_init_lines: list[str] = []
         state_layer = ""
-        if self._module.uses_database or shared_state_inner is not None:
+        if (
+            self._module.uses_database
+            or shared_state_inner is not None
+            or self._module.uses_throttle
+        ):
             init_fields: list[str] = []
             if self._module.uses_database:
                 default_url = (
@@ -1537,6 +1639,12 @@ class RustCodeGenerator:
                     f"tokio::sync::RwLock::new({shared_state_inner.to_rust()}::default()));"
                 )
                 init_fields.append("shared_state")
+            if self._module.uses_throttle:
+                state_init_lines.append(
+                    "    let throttle = std::sync::Arc::new("
+                    "std::sync::Mutex::new(HashMap::new()));"
+                )
+                init_fields.append("throttle")
             state_init_lines.append(
                 f"    let pycast_state = PyCastAppState {{ {', '.join(init_fields)} }};"
             )
