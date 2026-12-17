@@ -243,6 +243,8 @@ class PyCastCompiler:
         db_backend: str = "sqlite",
         lockfile_path: Path | None = None,
         pyo3_mode: bool = False,
+        distroless: bool = False,
+        auditable: bool = False,
     ) -> BuildResult:
         """Compile a Python project into a Rust Cargo project, Dockerfile, or PyO3 extension."""
         module = self.check_file(source_path)
@@ -281,6 +283,8 @@ class PyCastCompiler:
             ca_cert_pem=ca_cert_pem,
             lockfile_content=lockfile_content,
             migrations_sql=migrations_sql,
+            distroless=distroless,
+            auditable=auditable,
         )
         return BuildResult(
             module=module,

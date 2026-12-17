@@ -48,6 +48,8 @@ class RustProjectEmitter:
         ca_cert_pem: str | None = None,
         lockfile_content: str | None = None,
         migrations_sql: str | None = None,
+        distroless: bool = False,
+        auditable: bool = False,
     ) -> list[Path]:
         """Emit all generated Rust project artifacts and return written paths."""
         crate_name = sanitize_crate_name(app_name)
@@ -118,6 +120,8 @@ class RustProjectEmitter:
                         crate_name,
                         has_custom_ca=has_custom_ca,
                         has_lockfile=has_lockfile,
+                        distroless=distroless,
+                        auditable=auditable,
                     ),
                 )
             )
@@ -238,8 +242,10 @@ class RustProjectEmitter:
         crate_name: str,
         has_custom_ca: bool = False,
         has_lockfile: bool = False,
+        distroless: bool = False,
+        auditable: bool = False,
     ) -> str:
-        """Build a multi-stage Dockerfile producing a slim native Rust container."""
+        """Build a multi-stage Dockerfile with optional distroless runtime and cargo-auditable."""
         ca_steps = ""
         if has_custom_ca:
             ca_steps = (
@@ -248,26 +254,46 @@ class RustProjectEmitter:
                 'ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"\n'
                 'ENV CARGO_HTTP_CAINFO="/etc/ssl/certs/ca-certificates.crt"\n'
             )
-        copy_cargo = "COPY Cargo.toml Cargo.lock ./\n" if has_lockfile else "COPY Cargo.toml ./\n"
-        build_cmd = (
-            "RUN cargo build --release --locked\n\n"
-            if has_lockfile
-            else "RUN cargo build --release\n\n"
+        audit_install = (
+            "RUN cargo install --locked cargo-auditable\n" if auditable else ""
         )
+        copy_cargo = "COPY Cargo.toml Cargo.lock ./\n" if has_lockfile else "COPY Cargo.toml ./\n"
+        cargo_prefix = "cargo auditable build" if auditable else "cargo build"
+        locked_flag = " --locked" if has_lockfile else ""
+        build_cmd = f"RUN {cargo_prefix} --release{locked_flag}\n\n"
+
+        copy_bin = (
+            f"COPY --from=builder /app/target/release/{crate_name} "
+            f"/usr/local/bin/{crate_name}\n"
+        )
+        if distroless:
+            runtime_stage = (
+                "FROM gcr.io/distroless/cc-debian12:nonroot AS runtime\n"
+                f"{copy_bin}"
+                "EXPOSE 8000\n"
+                'ENV PORT="8000"\n'
+                f'ENTRYPOINT ["/usr/local/bin/{crate_name}"]\n'
+            )
+        else:
+            runtime_stage = (
+                "FROM debian:bookworm-slim AS runtime\n"
+                "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates "
+                "&& rm -rf /var/lib/apt/lists/*\n"
+                f"{copy_bin}"
+                "EXPOSE 8000\n"
+                'ENV PORT="8000"\n'
+                f'CMD ["/usr/local/bin/{crate_name}"]\n'
+            )
+
         return (
             "FROM rust:1-slim-bookworm AS builder\n"
             "WORKDIR /app\n"
             f"{ca_steps}"
+            f"{audit_install}"
             f"{copy_cargo}"
             "COPY src ./src\n"
             f"{build_cmd}"
-            "FROM debian:bookworm-slim AS runtime\n"
-            "RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates "
-            "&& rm -rf /var/lib/apt/lists/*\n"
-            f"COPY --from=builder /app/target/release/{crate_name} /usr/local/bin/{crate_name}\n"
-            "EXPOSE 8000\n"
-            'ENV PORT="8000"\n'
-            f'CMD ["/usr/local/bin/{crate_name}"]\n'
+            f"{runtime_stage}"
         )
 
     @staticmethod
