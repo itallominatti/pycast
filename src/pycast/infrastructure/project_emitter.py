@@ -121,6 +121,50 @@ class RustProjectEmitter:
             )
         return written
 
+    def emit_pyo3(
+        self,
+        output_dir: Path,
+        app_name: str,
+        lib_rs: str,
+        features: CargoFeatures | None = None,
+    ) -> list[Path]:
+        """Emit a PyO3 + Maturin native Rust extension crate importable by Python."""
+        crate_name = sanitize_crate_name(app_name)
+        resolved_root = output_dir.resolve()
+        resolved_root.mkdir(parents=True, exist_ok=True)
+        crate_features = features or CargoFeatures()
+
+        deps = ['pyo3 = { version = "0.22", features = ["extension-module"] }']
+        for dep_name, dep_spec in crate_features.extra_deps:
+            deps.append(f"{dep_name} = {dep_spec}")
+
+        cargo_toml = (
+            "[package]\n"
+            f'name = "{crate_name}"\n'
+            'version = "0.1.0"\n'
+            'edition = "2021"\n\n'
+            "[lib]\n"
+            f'name = "{crate_name}"\n'
+            'crate-type = ["cdylib"]\n\n'
+            "[dependencies]\n"
+            + "\n".join(deps)
+            + "\n"
+        )
+        pyproject = (
+            "[build-system]\n"
+            'requires = ["maturin>=1.7,<2.0"]\n'
+            'build-backend = "maturin"\n\n'
+            "[project]\n"
+            f'name = "{crate_name}"\n'
+            'version = "0.1.0"\n'
+            'requires-python = ">=3.11"\n'
+        )
+        return [
+            self._safe_write(resolved_root, Path("Cargo.toml"), cargo_toml),
+            self._safe_write(resolved_root, Path("pyproject.toml"), pyproject),
+            self._safe_write(resolved_root, Path("src") / "lib.rs", lib_rs),
+        ]
+
     @staticmethod
     def _safe_write(root: Path, relative_path: Path, content: str) -> Path:
         """Write file ensuring target path cannot escape output root."""

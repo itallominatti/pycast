@@ -70,6 +70,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Existing Cargo.lock to embed for reproducible --locked Docker builds.",
     )
+    build_cmd.add_argument(
+        "--pyo3",
+        action="store_true",
+        help="Emit a PyO3 + Maturin native Rust extension importable by Python projects.",
+    )
     return parser
 
 
@@ -112,6 +117,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 ca_cert_path=ca_cert,
                 db_backend=args.db_backend,
                 lockfile_path=lockfile,
+                pyo3_mode=args.pyo3,
             )
             print(f"Built Rust project in {args.output.resolve()}:")
             for path in result.written_files:

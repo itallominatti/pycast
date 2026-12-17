@@ -317,13 +317,15 @@ class SerializerMethodIR:
 
 @dataclass(frozen=True)
 class ModelIR:
-    """Pydantic BaseModel, BaseSettings, or DRF Serializer mapped to a Rust struct."""
+    """Pydantic BaseModel, BaseSettings, DRF Serializer, or @dataclass mapped to a Rust struct."""
 
     name: str
     fields: tuple[FieldIR, ...]
     validators: tuple[FieldValidatorIR, ...] = ()
     computed_methods: tuple[SerializerMethodIR, ...] = ()
+    methods: tuple[FunctionIR, ...] = ()
     is_settings: bool = False
+    is_dataclass: bool = False
     base_models: tuple[str, ...] = ()
     source_module: str | None = None
     location: SourceLocation | None = None
@@ -385,6 +387,8 @@ class RouteIR:
     status_code: int = 200
     router_var: str | None = None
     requires_auth: bool = False
+    custom_permissions: tuple[str, ...] = ()
+    page_size: int | None = None
     throttle_rpm: int | None = None
     uses_request_user: bool = False
     uses_request_query_params: bool = False
@@ -423,6 +427,14 @@ class SubModuleIR:
 
 
 @dataclass(frozen=True)
+class PermissionIR:
+    """Custom DRF BasePermission subclass compiled to a Rust guard function."""
+
+    name: str
+    func: FunctionIR
+
+
+@dataclass(frozen=True)
 class ModuleIR:
     """Top-level compiled Python module IR."""
 
@@ -432,6 +444,7 @@ class ModuleIR:
     functions: tuple[FunctionIR, ...]
     routes: tuple[RouteIR, ...]
     enums: tuple[EnumIR, ...] = ()
+    permissions: tuple[PermissionIR, ...] = ()
     submodules: tuple[SubModuleIR, ...] = ()
     local_imports: tuple[str, ...] = ()
     imported_modules: tuple[str, ...] = ()

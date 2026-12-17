@@ -36,6 +36,7 @@ from pycast.domain.ir import (
     ModelIR,
     ModuleIR,
     ParamIR,
+    PermissionIR,
     RaiseHttpExceptionStmt,
     ReturnStmt,
     RouteIR,
@@ -81,6 +82,7 @@ ALLOWED_IMPORT_MODULES = frozenset(
         "uuid",
         "datetime",
         "decimal",
+        "dataclasses",
         "httpx",
         "pycast",
     }
@@ -164,15 +166,41 @@ class StrictPythonParser:
         self._router_prefixes: dict[str, str] = {}
         self._router_includes: list[RouterIncludeIR] = []
         self._drf_api_views: dict[
-            str, tuple[list[HttpMethod], FunctionIR, bool, int, int | None, bool, bool, bool]
+            str,
+            tuple[
+                list[HttpMethod],
+                FunctionIR,
+                bool,
+                tuple[str, ...],
+                int,
+                int | None,
+                bool,
+                bool,
+                bool,
+            ],
         ] = {}
         self._drf_class_views: dict[
             str,
-            list[tuple[HttpMethod, str, FunctionIR, bool, int, int | None, bool, bool, bool]],
+            list[
+                tuple[
+                    HttpMethod,
+                    str,
+                    FunctionIR,
+                    bool,
+                    tuple[str, ...],
+                    int | None,
+                    int,
+                    int | None,
+                    bool,
+                    bool,
+                    bool,
+                ]
+            ],
         ] = {}
         self._drf_url_bindings: list[tuple[str, str, bool]] = []
         self._drf_routers: set[str] = set()
         self._drf_paginations: dict[str, int] = {}
+        self._drf_permissions: dict[str, PermissionIR] = {}
         self._drf_throttles: dict[str, int] = {
             "UserRateThrottle": 60,
             "AnonRateThrottle": 30,
@@ -251,6 +279,7 @@ class StrictPythonParser:
             app_var=self._app_var,
             models=tuple(models),
             enums=tuple(enums),
+            permissions=tuple(self._drf_permissions.values()),
             functions=tuple(functions),
             routes=tuple(routes),
             local_imports=tuple(self._local_imports),
@@ -413,6 +442,33 @@ class StrictPythonParser:
             self._drf_paginations[node.name] = page_size
             return True
 
+        if "BasePermission" in base_names:
+            for stmt in node.body:
+                if isinstance(stmt, ast.FunctionDef) and stmt.name == "has_permission":
+                    clean_args = [a for a in stmt.args.args if a.arg not in {"self", "request"}]
+                    stripped = ast.FunctionDef(
+                        name=f"perm_{node.name.lower()}",
+                        args=ast.arguments(
+                            posonlyargs=[],
+                            args=clean_args,
+                            kwonlyargs=[],
+                            kw_defaults=[],
+                            defaults=[],
+                        ),
+                        body=stmt.body,
+                        decorator_list=[],
+                        returns=stmt.returns or ast.Name(id="bool", ctx=ast.Load()),
+                        type_comment=None,
+                        type_params=[],
+                    )
+                    ast.copy_location(stripped, stmt)
+                    self._drf_permissions[node.name] = PermissionIR(
+                        name=node.name,
+                        func=self._parse_function(stripped),
+                    )
+                    return True
+            return True
+
         if "UserRateThrottle" in base_names or "AnonRateThrottle" in base_names:
             rpm = 60
             for stmt in node.body:
@@ -500,6 +556,7 @@ class StrictPythonParser:
                     methods,
                     handler,
                     requires_auth,
+                    custom_perms,
                     status_code,
                     throttle_rpm,
                     uses_user,
@@ -523,8 +580,9 @@ class StrictPythonParser:
                             handler=bound_handler,
                             status_code=status_code,
                             requires_auth=requires_auth,
+                            custom_permissions=custom_perms,
                             throttle_rpm=throttle_rpm,
-                            uses_request_user=uses_user,
+                            uses_request_user=uses_user or bool(custom_perms),
                             uses_request_query_params=uses_qp,
                             uses_request_meta=uses_meta,
                             location=handler.location,
@@ -536,6 +594,8 @@ class StrictPythonParser:
                     suffix,
                     handler,
                     requires_auth,
+                    custom_perms,
+                    page_size,
                     status_code,
                     throttle_rpm,
                     uses_user,
@@ -552,8 +612,10 @@ class StrictPythonParser:
                             handler=handler,
                             status_code=status_code,
                             requires_auth=requires_auth,
+                            custom_permissions=custom_perms,
+                            page_size=page_size,
                             throttle_rpm=throttle_rpm,
-                            uses_request_user=uses_user,
+                            uses_request_user=uses_user or bool(custom_perms),
                             uses_request_query_params=uses_qp,
                             uses_request_meta=uses_meta,
                             location=handler.location,
@@ -585,6 +647,7 @@ class StrictPythonParser:
         """Parse DRF @api_view with optional @permission_classes and @throttle_classes."""
         methods: list[HttpMethod] | None = None
         requires_auth = False
+        custom_perms: list[str] = []
         throttle_rpm: int | None = None
 
         for decorator in node.decorator_list:
@@ -608,9 +671,13 @@ class StrictPythonParser:
                 and isinstance(decorator.args[0], ast.List)
             ):
                 for el in decorator.args[0].elts:
-                    if isinstance(el, ast.Name) and el.id == "IsAuthenticated":
-                        requires_auth = True
-                        self._uses_jwt = True
+                    if isinstance(el, ast.Name):
+                        if el.id == "IsAuthenticated":
+                            requires_auth = True
+                            self._uses_jwt = True
+                        elif el.id in self._drf_permissions:
+                            custom_perms.append(el.id)
+                            self._uses_jwt = True
             elif (
                 isinstance(decorator, ast.Call)
                 and isinstance(decorator.func, ast.Name)
@@ -652,6 +719,7 @@ class StrictPythonParser:
             methods,
             handler,
             requires_auth,
+            tuple(custom_perms),
             status_code,
             throttle_rpm,
             uses_user,
@@ -678,11 +746,27 @@ class StrictPythonParser:
             return False
 
         requires_auth = False
+        custom_perms: list[str] = []
+        page_size: int | None = None
         throttle_rpm: int | None = None
         serializer_class: str | None = None
         table_name: str | None = None
+        search_fields: list[str] = []
+        ordering_fields: list[str] = []
         entries: list[
-            tuple[HttpMethod, str, FunctionIR, bool, int, int | None, bool, bool, bool]
+            tuple[
+                HttpMethod,
+                str,
+                FunctionIR,
+                bool,
+                tuple[str, ...],
+                int | None,
+                int,
+                int | None,
+                bool,
+                bool,
+                bool,
+            ]
         ] = []
         defined_actions: set[str] = set()
 
@@ -703,9 +787,27 @@ class StrictPythonParser:
             attr = stmt.targets[0].id
             if attr == "permission_classes" and isinstance(stmt.value, ast.List):
                 for el in stmt.value.elts:
-                    if isinstance(el, ast.Name) and el.id == "IsAuthenticated":
-                        requires_auth = True
-                        self._uses_jwt = True
+                    if isinstance(el, ast.Name):
+                        if el.id == "IsAuthenticated":
+                            requires_auth = True
+                            self._uses_jwt = True
+                        elif el.id in self._drf_permissions:
+                            custom_perms.append(el.id)
+                            self._uses_jwt = True
+            elif attr == "pagination_class" and isinstance(stmt.value, ast.Name):
+                page_size = self._drf_paginations.get(stmt.value.id, 10)
+            elif attr == "search_fields" and isinstance(stmt.value, ast.List):
+                search_fields = [
+                    el.value
+                    for el in stmt.value.elts
+                    if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                ]
+            elif attr == "ordering_fields" and isinstance(stmt.value, ast.List):
+                ordering_fields = [
+                    el.value
+                    for el in stmt.value.elts
+                    if isinstance(el, ast.Constant) and isinstance(el.value, str)
+                ]
             elif attr == "throttle_classes" and isinstance(stmt.value, ast.List):
                 for el in stmt.value.elts:
                     if isinstance(el, ast.Name) and el.id in self._drf_throttles:
@@ -719,6 +821,8 @@ class StrictPythonParser:
                 and isinstance(stmt.value.value, str)
             ):
                 table_name = stmt.value.value
+
+        custom_perms_tuple = tuple(custom_perms)
 
         for stmt in node.body:
             if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -760,6 +864,8 @@ class StrictPythonParser:
                             act_suffix,
                             handler,
                             requires_auth,
+                            custom_perms_tuple,
+                            None,
                             detected_status,
                             throttle_rpm,
                             uses_user,
@@ -808,12 +914,15 @@ class StrictPythonParser:
             )
             ast.copy_location(stripped, stmt)
             handler = self._parse_function(stripped)
+            apply_page = page_size if method_name in {"list", "get"} else None
             entries.append(
                 (
                     http_method,
                     suffix,
                     handler,
                     requires_auth,
+                    custom_perms_tuple,
+                    apply_page,
                     detected_status,
                     throttle_rpm,
                     uses_user,
@@ -834,7 +943,11 @@ class StrictPythonParser:
                     resolved_table,
                     defined_actions,
                     requires_auth,
+                    custom_perms_tuple,
+                    page_size,
                     throttle_rpm,
+                    search_fields,
+                    ordering_fields,
                 )
             )
 
@@ -882,11 +995,41 @@ class StrictPythonParser:
         table_name: str,
         defined_actions: set[str],
         requires_auth: bool,
+        custom_perms: tuple[str, ...],
+        page_size: int | None,
         throttle_rpm: int | None,
-    ) -> list[tuple[HttpMethod, str, FunctionIR, bool, int, int | None, bool, bool, bool]]:
-        """Auto-generate SQLx CRUD handlers for ModelViewSet / ListCreateAPIView."""
+        search_fields: list[str],
+        ordering_fields: list[str],
+    ) -> list[
+        tuple[
+            HttpMethod,
+            str,
+            FunctionIR,
+            bool,
+            tuple[str, ...],
+            int | None,
+            int,
+            int | None,
+            bool,
+            bool,
+            bool,
+        ]
+    ]:
+        """Auto-generate SQLx CRUD handlers with SearchFilter, OrderingFilter, and Pagination."""
         synthesized: list[
-            tuple[HttpMethod, str, FunctionIR, bool, int, int | None, bool, bool, bool]
+            tuple[
+                HttpMethod,
+                str,
+                FunctionIR,
+                bool,
+                tuple[str, ...],
+                int | None,
+                int,
+                int | None,
+                bool,
+                bool,
+                bool,
+            ]
         ] = []
         db_param = ParamIR(name="db", py_type=PrimitiveType(PrimitiveKind.DATABASE))
         pk_param = ParamIR(name="pk", py_type=PrimitiveType(PrimitiveKind.INT))
@@ -905,26 +1048,71 @@ class StrictPythonParser:
 
         if want_list and "list" not in defined_actions and "get" not in defined_actions:
             self._uses_database = True
-            list_fn = FunctionIR(
-                name=f"{class_name.lower()}_list",
-                params=(db_param,),
-                return_type=ListType(element=model_ref),
-                body=(
+            order_clause = f" ORDER BY {ordering_fields[0]}" if ordering_fields else ""
+            if search_fields:
+                first_col = search_fields[0]
+                query_sql = f"SELECT * FROM {table_name} WHERE {first_col} LIKE $1{order_clause}"
+                list_body: tuple[StatementIR, ...] = (
+                    VarDeclStmt(
+                        name="search_term",
+                        py_type=PrimitiveType(PrimitiveKind.STR),
+                        value=MethodCallExpr(
+                            receiver=VarExpr("__req_query"),
+                            method="get",
+                            args=(LiteralExpr("search"), LiteralExpr("")),
+                        ),
+                    ),
+                    VarDeclStmt(
+                        name="like_pattern",
+                        py_type=PrimitiveType(PrimitiveKind.STR),
+                        value=FStringExpr(template="%{}%", args=(VarExpr("search_term"),)),
+                    ),
                     ReturnStmt(
                         value=MethodCallExpr(
                             receiver=VarExpr("db"),
                             method="fetch_all_as",
                             args=(
                                 VarExpr(serializer_class),
-                                LiteralExpr(f"SELECT * FROM {table_name}"),
+                                LiteralExpr(query_sql),
+                                ListLiteralExpr(elements=(VarExpr("like_pattern"),)),
                             ),
                         )
                     ),
-                ),
+                )
+            else:
+                list_body = (
+                    ReturnStmt(
+                        value=MethodCallExpr(
+                            receiver=VarExpr("db"),
+                            method="fetch_all_as",
+                            args=(
+                                VarExpr(serializer_class),
+                                LiteralExpr(f"SELECT * FROM {table_name}{order_clause}"),
+                            ),
+                        )
+                    ),
+                )
+            list_fn = FunctionIR(
+                name=f"{class_name.lower()}_list",
+                params=(db_param,),
+                return_type=ListType(element=model_ref),
+                body=list_body,
                 is_async=True,
             )
             synthesized.append(
-                (HttpMethod.GET, "", list_fn, requires_auth, 200, throttle_rpm, False, False, False)
+                (
+                    HttpMethod.GET,
+                    "",
+                    list_fn,
+                    requires_auth,
+                    custom_perms,
+                    page_size,
+                    200,
+                    throttle_rpm,
+                    False,
+                    bool(search_fields) or page_size is not None,
+                    False,
+                )
             )
 
         if want_retrieve and "retrieve" not in defined_actions:
@@ -954,6 +1142,8 @@ class StrictPythonParser:
                     "{pk}",
                     ret_fn,
                     requires_auth,
+                    custom_perms,
+                    None,
                     200,
                     throttle_rpm,
                     False,
@@ -989,6 +1179,8 @@ class StrictPythonParser:
                     "{pk}",
                     del_fn,
                     requires_auth,
+                    custom_perms,
+                    None,
                     204,
                     throttle_rpm,
                     False,
@@ -1156,13 +1348,29 @@ class StrictPythonParser:
         return EnumIR(name=node.name, variants=tuple(variants), location=self._loc(node))
 
     def _parse_model(self, node: ast.ClassDef) -> ModelIR:
-        """Parse a Pydantic BaseModel, BaseSettings, DRF Serializer, or inherited model class."""
+        """Parse BaseModel, BaseSettings, DRF Serializer, @dataclass, or typed OOP class."""
         base_names = [self._extract_base_name(base) for base in node.bases]
         base_names = [b for b in base_names if b]
-        if not base_names or "object" in base_names:
+        is_dataclass = any(
+            (isinstance(d, ast.Name) and d.id == "dataclass")
+            or (
+                isinstance(d, ast.Call)
+                and isinstance(d.func, ast.Name)
+                and d.func.id == "dataclass"
+            )
+            for d in node.decorator_list
+        )
+        has_methods = any(isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)) for s in node.body)
+
+        if not base_names and not is_dataclass and not has_methods:
             raise TypeCheckError(
                 f"Class '{node.name}' must inherit from Pydantic 'BaseModel', "
-                "'BaseSettings', DRF 'Serializer', or another model.",
+                "'BaseSettings', DRF 'Serializer', use @dataclass, or define typed methods.",
+                self._loc(node),
+            )
+        if "object" in base_names:
+            raise TypeCheckError(
+                f"Class '{node.name}' cannot inherit directly from 'object'.",
                 self._loc(node),
             )
 
@@ -1177,6 +1385,7 @@ class StrictPythonParser:
         fields: list[FieldIR] = []
         validators: list[FieldValidatorIR] = []
         computed_methods: list[SerializerMethodIR] = []
+        methods: list[FunctionIR] = []
         method_field_names: set[str] = set()
         for stmt in node.body:
             if self._is_docstring_stmt(stmt) or isinstance(stmt, ast.Pass):
@@ -1195,8 +1404,12 @@ class StrictPythonParser:
                 if drf_field is not None:
                     fields.append(drf_field)
                     continue
-            if isinstance(stmt, ast.FunctionDef):
-                if is_drf_serializer and stmt.name.startswith("get_"):
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if (
+                    is_drf_serializer
+                    and isinstance(stmt, ast.FunctionDef)
+                    and stmt.name.startswith("get_")
+                ):
                     target_field = stmt.name[4:]
                     if target_field in method_field_names:
                         clean_args = [a for a in stmt.args.args if a.arg != "self"]
@@ -1223,14 +1436,52 @@ class StrictPythonParser:
                             )
                         )
                         continue
-                validator = self._try_parse_field_validator(stmt)
-                if validator is not None:
-                    validators.append(validator)
-                    continue
+                if isinstance(stmt, ast.FunctionDef):
+                    validator = self._try_parse_field_validator(stmt)
+                    if validator is not None:
+                        validators.append(validator)
+                        continue
+                clean_args = [a for a in stmt.args.args if a.arg != "self"]
+                stripped_method = (
+                    ast.AsyncFunctionDef(
+                        name=stmt.name,
+                        args=ast.arguments(
+                            posonlyargs=[],
+                            args=clean_args,
+                            kwonlyargs=[],
+                            kw_defaults=[],
+                            defaults=stmt.args.defaults,
+                        ),
+                        body=stmt.body,
+                        decorator_list=[],
+                        returns=stmt.returns,
+                        type_comment=None,
+                        type_params=[],
+                    )
+                    if isinstance(stmt, ast.AsyncFunctionDef)
+                    else ast.FunctionDef(
+                        name=stmt.name,
+                        args=ast.arguments(
+                            posonlyargs=[],
+                            args=clean_args,
+                            kwonlyargs=[],
+                            kw_defaults=[],
+                            defaults=stmt.args.defaults,
+                        ),
+                        body=stmt.body,
+                        decorator_list=[],
+                        returns=stmt.returns,
+                        type_comment=None,
+                        type_params=[],
+                    )
+                )
+                ast.copy_location(stripped_method, stmt)
+                methods.append(self._parse_function(stripped_method))
+                continue
             if isinstance(stmt, ast.Assign):
                 raise TypeCheckError(
                     f"Model '{node.name}' contains an untyped attribute. "
-                    "All Pydantic model fields must have explicit type annotations.",
+                    "All model fields must have explicit type annotations.",
                     self._loc(stmt),
                 )
             raise UnsupportedSyntaxError(
@@ -1243,7 +1494,9 @@ class StrictPythonParser:
             fields=tuple(fields),
             validators=tuple(validators),
             computed_methods=tuple(computed_methods),
+            methods=tuple(methods),
             is_settings=is_settings,
+            is_dataclass=is_dataclass,
             base_models=custom_bases,
             location=self._loc(node),
         )

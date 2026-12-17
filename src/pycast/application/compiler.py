@@ -12,6 +12,7 @@ from pycast.domain.ir import (
     FunctionIR,
     ModelIR,
     ModuleIR,
+    PermissionIR,
     RouteIR,
     SubModuleIR,
 )
@@ -91,6 +92,7 @@ class PyCastCompiler:
         submodules: list[SubModuleIR] = []
         collected_models: list[ModelIR] = []
         collected_enums: list[EnumIR] = []
+        collected_permissions: list[PermissionIR] = []
         collected_functions: list[FunctionIR] = []
         collected_routes: list[RouteIR] = []
         imported_modules: set[str] = set(entry_module.imported_modules)
@@ -141,6 +143,7 @@ class PyCastCompiler:
             collected_models.extend(own_models)
             collected_enums.extend(e for e in dep_module.enums if e.source_module is not None)
             collected_enums.extend(own_enums)
+            collected_permissions.extend(dep_module.permissions)
             collected_functions.extend(
                 f for f in dep_module.functions if f.source_module is not None
             )
@@ -157,6 +160,7 @@ class PyCastCompiler:
 
         collected_models.extend(entry_module.models)
         collected_enums.extend(entry_module.enums)
+        collected_permissions.extend(entry_module.permissions)
         collected_functions.extend(entry_module.functions)
         collected_routes.extend(entry_module.routes)
 
@@ -181,6 +185,7 @@ class PyCastCompiler:
             app_var=entry_module.app_var,
             models=tuple(collected_models),
             enums=tuple(collected_enums),
+            permissions=tuple(collected_permissions),
             functions=tuple(collected_functions),
             routes=tuple(resolved_routes),
             submodules=tuple(submodules),
@@ -237,13 +242,30 @@ class PyCastCompiler:
         ca_cert_path: Path | None = None,
         db_backend: str = "sqlite",
         lockfile_path: Path | None = None,
+        pyo3_mode: bool = False,
     ) -> BuildResult:
-        """Compile a Python project into a multi-module Rust Cargo project and Dockerfile."""
+        """Compile a Python project into a Rust Cargo project, Dockerfile, or PyO3 extension."""
         module = self.check_file(source_path)
         generator = RustCodeGenerator(module, db_backend=db_backend, plugins=self._plugins)
+        crate_name = app_name or source_path.stem
+
+        if pyo3_mode:
+            lib_rs = generator.generate_pyo3_lib_rs(crate_name)
+            written = self._emitter.emit_pyo3(
+                output_dir=output_dir,
+                app_name=crate_name,
+                lib_rs=lib_rs,
+                features=generator.required_crates(),
+            )
+            return BuildResult(
+                module=module,
+                written_files=tuple(written),
+                main_rs=lib_rs,
+                submodule_files={},
+            )
+
         main_rs = generator.generate_main_rs()
         submodule_files = generator.generate_submodules()
-        crate_name = app_name or source_path.stem
         ca_cert_pem = ca_cert_path.read_text(encoding="utf-8") if ca_cert_path is not None else None
         lockfile_content = (
             lockfile_path.read_text(encoding="utf-8") if lockfile_path is not None else None

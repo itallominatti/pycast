@@ -205,9 +205,14 @@ class RustCodeGenerator:
 
         if self._module.routes:
             sections.append(self._emit_app_error())
+            if any(route.page_size is not None for route in self._module.routes):
+                sections.append(self._emit_paginated_response_struct())
 
         if self._module.uses_jwt:
             sections.append(self._emit_jwt_helper())
+
+        for perm in self._module.permissions:
+            sections.append(self._emit_permission_fn(perm))
 
         for plugin in self._active_plugins:
             helper = plugin.rust_helpers()
@@ -271,6 +276,109 @@ class RustCodeGenerator:
             lines.append("use serde::{Deserialize, Serialize};")
         lines.append("use std::collections::HashMap;")
         return "\n".join(lines)
+
+    @staticmethod
+    def _emit_paginated_response_struct() -> str:
+        """Emit DRF-compatible PaginatedResponse<T> wrapper struct."""
+        return (
+            "#[derive(Debug, Clone, Serialize, Deserialize)]\n"
+            "pub struct PaginatedResponse<T> {\n"
+            "    pub count: i64,\n"
+            "    pub page: i64,\n"
+            "    pub page_size: i64,\n"
+            "    pub results: Vec<T>,\n"
+            "}"
+        )
+
+    def _emit_permission_fn(self, perm: object) -> str:
+        """Emit Rust guard function for a custom DRF BasePermission subclass."""
+        from pycast.domain.ir import PermissionIR
+
+        assert isinstance(perm, PermissionIR)
+        previous_scope = self._var_types
+        self._var_types = {"__req_user": PrimitiveType(PrimitiveKind.STR)}
+        try:
+            body = self._emit_statements(perm.func.body, indent=1, route_context=None)
+        finally:
+            self._var_types = previous_scope
+        return f"fn {perm.func.name}(__req_user: String) -> bool {{\n{body}\n}}"
+
+    def generate_pyo3_lib_rs(self, crate_name: str) -> str:
+        """Generate a native PyO3 extension module (src/lib.rs) importable by Python."""
+        from pycast.infrastructure.project_emitter import sanitize_crate_name
+
+        safe_mod = sanitize_crate_name(crate_name)
+        sections: list[str] = [
+            "#![allow(unused_imports, unused_parens, dead_code, unused_mut)]",
+            "use pyo3::prelude::*;\nuse std::collections::HashMap;",
+        ]
+
+        py_classes: list[str] = []
+        py_fns: list[str] = []
+
+        for model in self._module.models:
+            py_classes.append(model.name)
+            field_lines = [
+                f"    pub {f.name}: {self._rust_type(f.py_type)}," for f in model.fields
+            ]
+            new_params = ", ".join(
+                f"{f.name}: {self._rust_type(f.py_type)}" for f in model.fields
+            )
+            new_inits = ", ".join(f.name for f in model.fields)
+            method_blocks = [
+                f"    #[new]\n    pub fn new({new_params}) -> Self {{\n"
+                f"        Self {{ {new_inits} }}\n    }}"
+            ]
+            for method in model.methods:
+                m_params = ", ".join(
+                    f"{p.name}: {self._rust_type(p.py_type)}" for p in method.params
+                )
+                sep = ", " if m_params else ""
+                previous_scope = self._var_types
+                self._var_types = {
+                    **{f.name: f.py_type for f in model.fields},
+                    **{p.name: p.py_type for p in method.params},
+                }
+                try:
+                    m_body = self._emit_statements(method.body, indent=2, route_context=None)
+                finally:
+                    self._var_types = previous_scope
+                ret_ty = self._rust_type(method.return_type)
+                method_blocks.append(
+                    f"    pub fn {method.name}(&self{sep}{m_params}) -> {ret_ty} {{\n"
+                    f"{m_body}\n    }}"
+                )
+
+            sections.append(
+                "#[pyclass(get_all, set_all)]\n"
+                "#[derive(Debug, Clone, Default)]\n"
+                f"pub struct {model.name} {{\n"
+                f"{chr(10).join(field_lines)}\n"
+                "}\n\n"
+                "#[pymethods]\n"
+                f"impl {model.name} {{\n"
+                + "\n\n".join(method_blocks)
+                + "\n}"
+            )
+
+        for func in self._module.functions:
+            py_fns.append(func.name)
+            sections.append(f"#[pyfunction]\n{self._emit_function(func, public=True)}")
+
+        reg_lines: list[str] = []
+        for cls_name in py_classes:
+            reg_lines.append(f"    m.add_class::<{cls_name}>()?;")
+        for fn_name in py_fns:
+            reg_lines.append(f"    m.add_function(wrap_pyfunction!({fn_name}, m)?)?;")
+        reg_block = "\n".join(reg_lines)
+        sections.append(
+            "#[pymodule]\n"
+            f"fn {safe_mod}(m: &Bound<'_, PyModule>) -> PyResult<()> {{\n"
+            f"{reg_block}\n"
+            "    Ok(())\n"
+            "}"
+        )
+        return "\n\n".join(sections) + "\n"
 
     @staticmethod
     def _emit_app_error() -> str:
@@ -424,7 +532,7 @@ class RustCodeGenerator:
         if model.is_settings:
             parts.append(self._emit_settings_from_env(model))
 
-        if model.computed_methods:
+        if model.computed_methods or model.methods:
             method_blocks = []
             for computed in model.computed_methods:
                 fn = computed.func
@@ -437,6 +545,26 @@ class RustCodeGenerator:
                 ret_ty = self._rust_type(fn.return_type)
                 method_blocks.append(
                     f"    pub fn {fn.name}(&self) -> {ret_ty} {{\n{body}\n    }}"
+                )
+            for method in model.methods:
+                async_kw = "async " if method.is_async else ""
+                m_params = ", ".join(
+                    f"{p.name}: {self._rust_type(p.py_type)}" for p in method.params
+                )
+                sep = ", " if m_params else ""
+                previous_scope = self._var_types
+                self._var_types = {
+                    **{f.name: f.py_type for f in model.fields},
+                    **{p.name: p.py_type for p in method.params},
+                }
+                try:
+                    body = self._emit_statements(method.body, indent=2, route_context=None)
+                finally:
+                    self._var_types = previous_scope
+                ret_ty = self._rust_type(method.return_type)
+                method_blocks.append(
+                    f"    pub {async_kw}fn {method.name}(&self{sep}{m_params}) -> {ret_ty} {{\n"
+                    f"{body}\n    }}"
                 )
             parts.append(f"impl {model.name} {{\n" + "\n\n".join(method_blocks) + "\n}")
 
@@ -820,6 +948,15 @@ class RustCodeGenerator:
             for param in cookie_params:
                 prelude_lines.append(self._emit_cookie_extract(param))
 
+        for perm_name in route.custom_permissions:
+            prelude_lines.append(
+                f"    if !perm_{perm_name.lower()}(__req_user.clone()) {{\n"
+                "        return Err(AppError::new(\n"
+                '            StatusCode::FORBIDDEN, "Permission denied."\n'
+                "        ));\n"
+                "    }"
+            )
+
         if route.uses_request_query_params:
             extractors.append("Query(__req_query): Query<HashMap<String, String>>")
         elif query_params:
@@ -1029,6 +1166,9 @@ class RustCodeGenerator:
         ret_type = route.handler.return_type
         if isinstance(ret_type, PrimitiveType) and ret_type.kind == PrimitiveKind.NONE:
             return "Result<StatusCode, AppError>"
+        if route.page_size is not None and isinstance(ret_type, ListType):
+            elem_ty = ret_type.element.to_rust()
+            return f"Result<Json<PaginatedResponse<{elem_ty}>>, AppError>"
         if route.status_code != 200:
             return f"Result<(StatusCode, Json<{ret_type.to_rust()}>), AppError>"
         return f"Result<Json<{ret_type.to_rust()}>, AppError>"
@@ -1189,6 +1329,21 @@ class RustCodeGenerator:
             if stmt.value is not None
             else "Default::default()"
         )
+        if route_context.page_size is not None and isinstance(ret_type, ListType):
+            ps = route_context.page_size
+            return (
+                f"{prefix}let __items = {value_code};\n"
+                f"{prefix}let __count = __items.len() as i64;\n"
+                f"{prefix}let __page: i64 = __req_query.get(\"page\")"
+                ".and_then(|v| v.parse().ok()).unwrap_or(1).max(1);\n"
+                f"{prefix}let __start = ((__page - 1) * {ps}) as usize;\n"
+                f"{prefix}let __page_items = __items.into_iter().skip(__start)"
+                f".take({ps} as usize).collect::<Vec<_>>();\n"
+                f"{prefix}return Ok(Json(PaginatedResponse {{\n"
+                f"{prefix}    count: __count, page: __page, page_size: {ps}, "
+                "results: __page_items,\n"
+                f"{prefix}}}));"
+            )
         if route_context.status_code != 200:
             return (
                 f"{prefix}return Ok(("
