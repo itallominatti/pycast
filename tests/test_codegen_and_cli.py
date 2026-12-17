@@ -95,3 +95,21 @@ def test_cli_check_and_build_commands(tmp_path: Path, capsys: pytest.CaptureFixt
     assert "missing a return type annotation" in capsys.readouterr().err
 
     assert run_cli(["check", str(tmp_path / "nonexistent.py")]) == 1
+
+
+def test_cli_build_with_custom_ca_cert(tmp_path: Path) -> None:
+    """CLI embeds a custom PEM root CA into the generated Docker builder stage."""
+    example_path = Path(__file__).resolve().parent.parent / "examples" / "users_api" / "app.py"
+    fake_ca = tmp_path / "corp.crt"
+    fake_ca.write_text(
+        "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "ca_out"
+
+    assert run_cli(["build", str(example_path), "-o", str(out_dir), "--ca-cert", str(fake_ca)]) == 0
+    assert (out_dir / "custom-ca.crt").is_file()
+    dockerfile = (out_dir / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY custom-ca.crt /usr/local/share/ca-certificates/custom-ca.crt" in dockerfile
+    assert "RUN update-ca-certificates" in dockerfile
+    assert 'ENV CARGO_HTTP_CAINFO="/etc/ssl/certs/ca-certificates.crt"' in dockerfile
