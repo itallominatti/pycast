@@ -27,14 +27,22 @@ DRF_EXCEPTION_STATUS: dict[str, int] = {
 
 DRF_FIELD_TYPE_MAP: dict[str, str] = {
     "CharField": "str",
+    "TextField": "str",
     "SlugField": "str",
     "URLField": "str",
     "IntegerField": "int",
+    "BigIntegerField": "int",
+    "PositiveIntegerField": "int",
+    "AutoField": "int",
+    "BigAutoField": "int",
+    "ForeignKey": "int",
+    "OneToOneField": "int",
     "FloatField": "float",
     "BooleanField": "bool",
     "EmailField": "EmailStr",
     "UUIDField": "UUID",
     "DateTimeField": "datetime",
+    "DateField": "datetime",
     "DecimalField": "Decimal",
 }
 

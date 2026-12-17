@@ -5,7 +5,13 @@ from importlib.metadata import entry_points
 from pycast.plugins.base import PyCastPlugin
 from pycast.plugins.boto3_plugin import Boto3Plugin
 from pycast.plugins.celery_plugin import CeleryPlugin
+from pycast.plugins.django_ecosystem_plugin import DjangoEcosystemPlugin
 from pycast.plugins.drf_plugin import DrfPlugin
+from pycast.plugins.enterprise_plugins import (
+    AppleIapPlugin,
+    MediaAndOfficePlugin,
+    SchedulerPlugin,
+)
 from pycast.plugins.pandas_plugin import PandasPlugin
 from pycast.plugins.redis_plugin import RedisPlugin
 from pycast.plugins.sqlalchemy_plugin import SqlAlchemyPlugin
@@ -27,6 +33,10 @@ class PluginRegistry:
             plugins=[
                 RedisPlugin(),
                 DrfPlugin(),
+                DjangoEcosystemPlugin(),
+                MediaAndOfficePlugin(),
+                SchedulerPlugin(),
+                AppleIapPlugin(),
                 Boto3Plugin(),
                 PandasPlugin(),
                 SqlAlchemyPlugin(),
