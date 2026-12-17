@@ -251,14 +251,15 @@ class ModuleValidator:
                             param.location,
                         )
                     continue
-                if param.is_header:
+                if param.is_header or param.is_cookie:
                     continue
                 if isinstance(param.py_type, SharedStateType):
                     continue
-                if (
-                    isinstance(param.py_type, PrimitiveType)
-                    and param.py_type.kind == PrimitiveKind.DATABASE
-                ):
+                if isinstance(param.py_type, PrimitiveType) and param.py_type.kind in {
+                    PrimitiveKind.DATABASE,
+                    PrimitiveKind.BACKGROUND_TASKS,
+                    PrimitiveKind.UPLOAD_FILE,
+                }:
                     continue
                 if isinstance(param.py_type, ModelRefType) and param.py_type.name in model_names:
                     body_params.append(param)

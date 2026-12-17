@@ -11,6 +11,7 @@ from pycast.domain.ir import (
     BinaryExpr,
     CallExpr,
     CorsConfig,
+    DictCompExpr,
     DictLiteralExpr,
     EnumIR,
     EnumVariantIR,
@@ -18,6 +19,7 @@ from pycast.domain.ir import (
     ExprStmt,
     FieldConstraints,
     FieldIR,
+    FieldValidatorIR,
     ForIterStmt,
     ForRangeStmt,
     FStringExpr,
@@ -40,6 +42,7 @@ from pycast.domain.ir import (
     RouterIncludeIR,
     SliceExpr,
     StatementIR,
+    TryExceptStmt,
     UnaryExpr,
     VarDeclStmt,
     VarExpr,
@@ -48,6 +51,7 @@ from pycast.domain.ir import (
 from pycast.domain.types import (
     DictType,
     ListType,
+    LiteralType,
     ModelRefType,
     OptionalType,
     PrimitiveKind,
@@ -96,7 +100,10 @@ PRIMITIVE_TYPE_MAP: dict[str, PrimitiveKind] = {
     "UUID": PrimitiveKind.UUID,
     "datetime": PrimitiveKind.DATETIME,
     "Decimal": PrimitiveKind.DECIMAL,
+    "EmailStr": PrimitiveKind.EMAIL_STR,
     "Database": PrimitiveKind.DATABASE,
+    "BackgroundTasks": PrimitiveKind.BACKGROUND_TASKS,
+    "UploadFile": PrimitiveKind.UPLOAD_FILE,
 }
 
 BINARY_OP_MAP: dict[type[ast.operator], str] = {
@@ -146,6 +153,8 @@ class StrictPythonParser:
         self._uses_httpx: bool = False
         self._uses_database: bool = False
         self._uses_shared_state: bool = False
+        self._uses_jwt: bool = False
+        self._uses_multipart: bool = False
 
     def parse(self, source: str, module_name: str) -> ModuleIR:
         """Parse Python source text into a validated ModuleIR."""
@@ -211,6 +220,8 @@ class StrictPythonParser:
             uses_httpx=self._uses_httpx,
             uses_database=self._uses_database,
             uses_shared_state=self._uses_shared_state,
+            uses_jwt=self._uses_jwt,
+            uses_multipart=self._uses_multipart,
         )
 
     def _loc(self, node: ast.AST) -> SourceLocation:
@@ -455,12 +466,18 @@ class StrictPythonParser:
         )
 
         fields: list[FieldIR] = []
+        validators: list[FieldValidatorIR] = []
         for stmt in node.body:
             if self._is_docstring_stmt(stmt) or isinstance(stmt, ast.Pass):
                 continue
             if isinstance(stmt, ast.AnnAssign):
                 fields.append(self._parse_model_field(stmt))
                 continue
+            if isinstance(stmt, ast.FunctionDef):
+                validator = self._try_parse_field_validator(stmt)
+                if validator is not None:
+                    validators.append(validator)
+                    continue
             if isinstance(stmt, ast.Assign):
                 raise TypeCheckError(
                     f"Model '{node.name}' contains an untyped attribute. "
@@ -475,10 +492,44 @@ class StrictPythonParser:
         return ModelIR(
             name=node.name,
             fields=tuple(fields),
+            validators=tuple(validators),
             is_settings=is_settings,
             base_models=custom_bases,
             location=self._loc(node),
         )
+
+    def _try_parse_field_validator(self, node: ast.FunctionDef) -> FieldValidatorIR | None:
+        """Parse Pydantic @field_validator('field') method inside a BaseModel."""
+        for decorator in node.decorator_list:
+            if (
+                isinstance(decorator, ast.Call)
+                and isinstance(decorator.func, ast.Name)
+                and decorator.func.id == "field_validator"
+                and decorator.args
+                and isinstance(decorator.args[0], ast.Constant)
+                and isinstance(decorator.args[0].value, str)
+            ):
+                field_name = decorator.args[0].value
+                clean_args = [arg for arg in node.args.args if arg.arg != "cls"]
+                stripped = ast.FunctionDef(
+                    name=node.name,
+                    args=ast.arguments(
+                        posonlyargs=[],
+                        args=clean_args,
+                        kwonlyargs=[],
+                        kw_defaults=[],
+                        defaults=[],
+                    ),
+                    body=node.body,
+                    decorator_list=[],
+                    returns=node.returns,
+                    type_comment=None,
+                    type_params=[],
+                )
+                ast.copy_location(stripped, node)
+                func = self._parse_function(stripped)
+                return FieldValidatorIR(field_name=field_name, func=func)
+        return None
 
     def _parse_model_field(self, node: ast.AnnAssign) -> FieldIR:
         """Parse an annotated field inside a Pydantic BaseModel."""
@@ -710,15 +761,21 @@ class StrictPythonParser:
             depends_on: str | None = None
             is_header = False
             header_alias: str | None = None
+            is_cookie = False
+            cookie_alias: str | None = None
 
             if index >= default_offset:
                 default_node = defaults[index - default_offset]
                 depends_on = self._try_extract_depends(default_node)
                 if depends_on is None:
-                    header_info = self._try_extract_header(default_node)
+                    header_info = self._try_extract_header_or_cookie(default_node, "Header")
+                    cookie_info = self._try_extract_header_or_cookie(default_node, "Cookie")
                     if header_info is not None:
                         is_header = True
                         default_expr, header_alias = header_info
+                    elif cookie_info is not None:
+                        is_cookie = True
+                        default_expr, cookie_alias = cookie_info
                     else:
                         default_expr = self._parse_expr(default_node)
             params.append(
@@ -729,6 +786,8 @@ class StrictPythonParser:
                     depends_on=depends_on,
                     header_alias=header_alias,
                     is_header=is_header,
+                    cookie_alias=cookie_alias,
+                    is_cookie=is_cookie,
                     location=self._loc(arg),
                 )
             )
@@ -749,12 +808,16 @@ class StrictPythonParser:
             return node.args[0].id
         return None
 
-    def _try_extract_header(self, node: ast.expr) -> tuple[ExprIR | None, str | None] | None:
-        """Extract default value and optional alias from FastAPI Header(...)."""
+    def _try_extract_header_or_cookie(
+        self,
+        node: ast.expr,
+        marker: str,
+    ) -> tuple[ExprIR | None, str | None] | None:
+        """Extract default value and optional alias from FastAPI Header(...) or Cookie(...)."""
         if (
             not isinstance(node, ast.Call)
             or not isinstance(node.func, ast.Name)
-            or node.func.id != "Header"
+            or node.func.id != marker
         ):
             return None
 
@@ -772,7 +835,7 @@ class StrictPythonParser:
                     default_expr = self._parse_expr(kw.value)
             elif kw.arg == "alias":
                 if not isinstance(kw.value, ast.Constant) or not isinstance(kw.value.value, str):
-                    raise TypeCheckError("Header alias must be a string literal.", self._loc(kw))
+                    raise TypeCheckError(f"{marker} alias must be a string literal.", self._loc(kw))
                 alias = kw.value.value
 
         return default_expr, alias
@@ -803,6 +866,8 @@ class StrictPythonParser:
             return self._parse_if(node, declared_vars)
         if isinstance(node, ast.Match):
             return self._parse_match(node, declared_vars)
+        if isinstance(node, ast.Try):
+            return self._parse_try(node, declared_vars)
         if isinstance(node, ast.While):
             return WhileStmt(
                 condition=self._parse_expr(node.test),
@@ -817,6 +882,14 @@ class StrictPythonParser:
             f"Unsupported statement '{type(node).__name__}'.",
             self._loc(node),
         )
+
+    def _parse_try(self, node: ast.Try, declared_vars: set[str]) -> TryExceptStmt:
+        """Parse try/except block into TryExceptStmt IR."""
+        if not node.handlers:
+            raise UnsupportedSyntaxError("try block must have an except handler.", self._loc(node))
+        try_body = tuple(self._parse_block(node.body, set(declared_vars)))
+        except_body = tuple(self._parse_block(node.handlers[0].body, set(declared_vars)))
+        return TryExceptStmt(try_body=try_body, except_body=except_body)
 
     def _parse_match(self, node: ast.Match, declared_vars: set[str]) -> MatchStmt:
         """Parse Python 3.10+ match/case statements into MatchStmt IR."""
@@ -1023,6 +1096,8 @@ class StrictPythonParser:
             if primitive is not None:
                 if primitive == PrimitiveKind.DATABASE:
                     self._uses_database = True
+                if primitive == PrimitiveKind.UPLOAD_FILE:
+                    self._uses_multipart = True
                 return PrimitiveType(primitive)
             return ModelRefType(name=name)
 
@@ -1050,6 +1125,17 @@ class StrictPythonParser:
 
     def _parse_generic_type(self, name: str, slice_node: ast.expr, node: ast.AST) -> PyType:
         """Parse generic type subscripts such as list[T], dict[K, V], Optional[T]."""
+        if name == "Literal":
+            elts = slice_node.elts if isinstance(slice_node, ast.Tuple) else [slice_node]
+            values: list[str] = []
+            for elt in elts:
+                if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
+                    raise TypeCheckError(
+                        "Literal[...] currently supports string literal values.",
+                        self._loc(elt),
+                    )
+                values.append(elt.value)
+            return LiteralType(values=tuple(values))
         if name == "Optional":
             return OptionalType(inner=self._parse_type(slice_node))
         if name == "SharedState":
@@ -1153,6 +1239,9 @@ class StrictPythonParser:
         if isinstance(node, ast.ListComp):
             return self._parse_list_comp(node)
 
+        if isinstance(node, ast.DictComp):
+            return self._parse_dict_comp(node)
+
         if isinstance(node, ast.JoinedStr):
             return self._parse_fstring(node)
 
@@ -1199,6 +1288,28 @@ class StrictPythonParser:
         condition = self._parse_expr(gen.ifs[0]) if gen.ifs else None
         return ListCompExpr(
             element=self._parse_expr(node.elt),
+            target=gen.target.id,
+            iterable=self._parse_expr(gen.iter),
+            condition=condition,
+        )
+
+    def _parse_dict_comp(self, node: ast.DictComp) -> DictCompExpr:
+        """Parse single-generator dict comprehension {k: v for x in iter if cond}."""
+        if len(node.generators) != 1:
+            raise UnsupportedSyntaxError(
+                "Only single-generator dict comprehensions are supported.",
+                self._loc(node),
+            )
+        gen = node.generators[0]
+        if not isinstance(gen.target, ast.Name):
+            raise UnsupportedSyntaxError(
+                "Dict comprehension target must be a variable name.",
+                self._loc(gen),
+            )
+        condition = self._parse_expr(gen.ifs[0]) if gen.ifs else None
+        return DictCompExpr(
+            key=self._parse_expr(node.key),
+            value=self._parse_expr(node.value),
             target=gen.target.id,
             iterable=self._parse_expr(gen.iter),
             condition=condition,
@@ -1259,6 +1370,8 @@ class StrictPythonParser:
                     f"Dynamic builtin '{callee}()' is forbidden in PyCast.",
                     self._loc(node),
                 )
+            if callee == "verify_jwt":
+                self._uses_jwt = True
             return CallExpr(
                 callee=callee,
                 positional_args=positional,

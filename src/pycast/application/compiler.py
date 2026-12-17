@@ -91,6 +91,8 @@ class PyCastCompiler:
         uses_httpx = entry_module.uses_httpx
         uses_database = entry_module.uses_database
         uses_shared_state = entry_module.uses_shared_state
+        uses_jwt = entry_module.uses_jwt
+        uses_multipart = entry_module.uses_multipart
 
         for dotted_name in entry_module.local_imports:
             dep_path = (base_dir.joinpath(*dotted_name.split("."))).with_suffix(".py").resolve()
@@ -140,6 +142,8 @@ class PyCastCompiler:
             uses_httpx = uses_httpx or dep_module.uses_httpx
             uses_database = uses_database or dep_module.uses_database
             uses_shared_state = uses_shared_state or dep_module.uses_shared_state
+            uses_jwt = uses_jwt or dep_module.uses_jwt
+            uses_multipart = uses_multipart or dep_module.uses_multipart
 
         collected_models.extend(entry_module.models)
         collected_enums.extend(entry_module.enums)
@@ -177,6 +181,8 @@ class PyCastCompiler:
             uses_httpx=uses_httpx,
             uses_database=uses_database,
             uses_shared_state=uses_shared_state,
+            uses_jwt=uses_jwt,
+            uses_multipart=uses_multipart,
         )
 
     @staticmethod
@@ -217,14 +223,19 @@ class PyCastCompiler:
         app_name: str | None = None,
         include_docker: bool = True,
         ca_cert_path: Path | None = None,
+        db_backend: str = "sqlite",
+        lockfile_path: Path | None = None,
     ) -> BuildResult:
         """Compile a Python project into a multi-module Rust Cargo project and Dockerfile."""
         module = self.check_file(source_path)
-        generator = RustCodeGenerator(module)
+        generator = RustCodeGenerator(module, db_backend=db_backend)
         main_rs = generator.generate_main_rs()
         submodule_files = generator.generate_submodules()
         crate_name = app_name or source_path.stem
         ca_cert_pem = ca_cert_path.read_text(encoding="utf-8") if ca_cert_path is not None else None
+        lockfile_content = (
+            lockfile_path.read_text(encoding="utf-8") if lockfile_path is not None else None
+        )
         written = self._emitter.emit(
             output_dir=output_dir,
             app_name=crate_name,
@@ -233,6 +244,7 @@ class PyCastCompiler:
             features=generator.required_crates(),
             include_docker=include_docker,
             ca_cert_pem=ca_cert_pem,
+            lockfile_content=lockfile_content,
         )
         return BuildResult(
             module=module,

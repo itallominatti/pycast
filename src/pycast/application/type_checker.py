@@ -264,7 +264,18 @@ class ExpressionTypeChecker:
         if isinstance(expr, CallExpr):
             if expr.callee == "len":
                 return PrimitiveType(PrimitiveKind.INT)
-            if expr.callee == "httpx.get":
+            if expr.callee in {"sum", "min", "max"} and expr.positional_args:
+                arg_type = self._infer_expr(
+                    expr.positional_args[0], scope, models, enums, functions, location
+                )
+                if isinstance(arg_type, ListType):
+                    return arg_type.element
+                return PrimitiveType(PrimitiveKind.INT)
+            if expr.callee == "sorted" and expr.positional_args:
+                return self._infer_expr(
+                    expr.positional_args[0], scope, models, enums, functions, location
+                )
+            if expr.callee in {"httpx.get", "verify_jwt"}:
                 return PrimitiveType(PrimitiveKind.STR)
             if expr.callee in models:
                 return ModelRefType(name=expr.callee)
@@ -288,6 +299,18 @@ class ExpressionTypeChecker:
                     return PrimitiveType(PrimitiveKind.INT)
                 if expr.method == "fetch_scalar_str":
                     return PrimitiveType(PrimitiveKind.STR)
+                if (
+                    expr.method == "fetch_one_as"
+                    and expr.args
+                    and isinstance(expr.args[0], VarExpr)
+                ):
+                    return ModelRefType(name=expr.args[0].name)
+                if (
+                    expr.method == "fetch_all_as"
+                    and expr.args
+                    and isinstance(expr.args[0], VarExpr)
+                ):
+                    return ListType(element=ModelRefType(name=expr.args[0].name))
             return None
 
         return None

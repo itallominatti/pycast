@@ -58,6 +58,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Path to a PEM root CA certificate to trust inside the Docker builder.",
     )
+    build_cmd.add_argument(
+        "--db-backend",
+        choices=("sqlite", "postgres"),
+        default="sqlite",
+        help="SQLx database backend when Database is used (default: sqlite).",
+    )
+    build_cmd.add_argument(
+        "--lockfile",
+        type=Path,
+        default=None,
+        help="Existing Cargo.lock to embed for reproducible --locked Docker builds.",
+    )
     return parser
 
 
@@ -88,12 +100,18 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             if ca_cert is not None and not ca_cert.is_file():
                 print(f"error: CA certificate file not found: {ca_cert}", file=sys.stderr)
                 return 1
+            lockfile: Path | None = args.lockfile
+            if lockfile is not None and not lockfile.is_file():
+                print(f"error: Cargo.lock file not found: {lockfile}", file=sys.stderr)
+                return 1
             result = compiler.build_file(
                 source_path=source_path,
                 output_dir=args.output,
                 app_name=args.name,
                 include_docker=not args.no_docker,
                 ca_cert_path=ca_cert,
+                db_backend=args.db_backend,
+                lockfile_path=lockfile,
             )
             print(f"Built Rust project in {args.output.resolve()}:")
             for path in result.written_files:
