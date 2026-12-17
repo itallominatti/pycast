@@ -26,6 +26,7 @@ class RustProjectEmitter:
         has_routes: bool,
         has_cors: bool = False,
         include_docker: bool = True,
+        ca_cert_pem: str | None = None,
     ) -> list[Path]:
         """Emit all generated Rust project artifacts and return written paths."""
         crate_name = sanitize_crate_name(app_name)
@@ -48,11 +49,20 @@ class RustProjectEmitter:
             )
         )
         if include_docker:
+            has_custom_ca = ca_cert_pem is not None
+            if ca_cert_pem is not None:
+                written.append(
+                    self._safe_write(
+                        resolved_root,
+                        Path("custom-ca.crt"),
+                        ca_cert_pem,
+                    )
+                )
             written.append(
                 self._safe_write(
                     resolved_root,
                     Path("Dockerfile"),
-                    self._dockerfile(crate_name),
+                    self._dockerfile(crate_name, has_custom_ca=has_custom_ca),
                 )
             )
             written.append(
@@ -101,11 +111,20 @@ class RustProjectEmitter:
         )
 
     @staticmethod
-    def _dockerfile(crate_name: str) -> str:
+    def _dockerfile(crate_name: str, has_custom_ca: bool = False) -> str:
         """Build a multi-stage Dockerfile producing a slim native Rust container."""
+        ca_steps = ""
+        if has_custom_ca:
+            ca_steps = (
+                "COPY custom-ca.crt /usr/local/share/ca-certificates/custom-ca.crt\n"
+                "RUN update-ca-certificates\n"
+                'ENV SSL_CERT_FILE="/etc/ssl/certs/ca-certificates.crt"\n'
+                'ENV CARGO_HTTP_CAINFO="/etc/ssl/certs/ca-certificates.crt"\n'
+            )
         return (
             "FROM rust:1.83-slim AS builder\n"
             "WORKDIR /app\n"
+            f"{ca_steps}"
             "COPY Cargo.toml ./\n"
             "COPY src ./src\n"
             "RUN cargo build --release\n\n"

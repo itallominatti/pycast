@@ -52,6 +52,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip generating Dockerfile and .dockerignore.",
     )
+    build_cmd.add_argument(
+        "--ca-cert",
+        type=Path,
+        default=None,
+        help="Path to a PEM root CA certificate to trust inside the Docker builder.",
+    )
     return parser
 
 
@@ -78,11 +84,16 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command == "build":
+            ca_cert: Path | None = args.ca_cert
+            if ca_cert is not None and not ca_cert.is_file():
+                print(f"error: CA certificate file not found: {ca_cert}", file=sys.stderr)
+                return 1
             result = compiler.build_file(
                 source_path=source_path,
                 output_dir=args.output,
                 app_name=args.name,
                 include_docker=not args.no_docker,
+                ca_cert_path=ca_cert,
             )
             print(f"Built Rust project in {args.output.resolve()}:")
             for path in result.written_files:

@@ -90,12 +90,14 @@ class PyCastCompiler:
         output_dir: Path,
         app_name: str | None = None,
         include_docker: bool = True,
+        ca_cert_path: Path | None = None,
     ) -> BuildResult:
         """Compile a Python file into a native Rust Cargo project and optional Dockerfile."""
         module = self.check_file(source_path)
         generator = RustCodeGenerator(module)
         main_rs = generator.generate_main_rs()
         crate_name = app_name or source_path.stem
+        ca_cert_pem = ca_cert_path.read_text(encoding="utf-8") if ca_cert_path is not None else None
         written = self._emitter.emit(
             output_dir=output_dir,
             app_name=crate_name,
@@ -103,5 +105,6 @@ class PyCastCompiler:
             has_routes=bool(module.routes),
             has_cors=module.cors is not None,
             include_docker=include_docker,
+            ca_cert_pem=ca_cert_pem,
         )
         return BuildResult(module=module, written_files=tuple(written), main_rs=main_rs)
